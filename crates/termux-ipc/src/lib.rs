@@ -1115,6 +1115,61 @@ mod android {
         }
     }
 
+    const TERMUX_PACKAGE: &str = "com.termux";
+    const MAX_DIRECT_BINDER_CLIP_BYTES: usize = 512 * 1024;
+
+    fn direct_clipboard_enabled() -> bool {
+        binder_enabled() && env::var_os("TERMUX_API_RS_DISABLE_DIRECT_CLIPBOARD").is_none()
+    }
+
+    pub fn clipboard_get() -> Result<Vec<u8>, IpcError> {
+        if direct_clipboard_enabled() {
+            let profile = profiling_enabled();
+            let t0 = Instant::now();
+            let uid = resolve_user_id().parse::<i32>().unwrap_or(0);
+            if let Ok(opt_text) = termux_binder::clipboard_get(TERMUX_PACKAGE, uid) {
+                let bytes = opt_text.map_or_else(Vec::new, String::into_bytes);
+                if profile {
+                    eprintln!(
+                        "[profile] transport=iclipboard method=getPrimaryClip total={}us bytes={}",
+                        t0.elapsed().as_micros(),
+                        bytes.len()
+                    );
+                }
+                return Ok(bytes);
+            }
+        }
+        let req = ApiRequest::new("Clipboard").wait_for_cmd_exit(false);
+        invoke_api(&req)
+    }
+
+    pub fn clipboard_set(payload: &[u8]) -> Result<(), IpcError> {
+        if direct_clipboard_enabled()
+            && payload.len() <= MAX_DIRECT_BINDER_CLIP_BYTES
+            && let Ok(text) = std::str::from_utf8(payload)
+        {
+            let profile = profiling_enabled();
+            let t0 = Instant::now();
+            let uid = resolve_user_id().parse::<i32>().unwrap_or(0);
+            if termux_binder::clipboard_set(text, TERMUX_PACKAGE, uid).is_ok() {
+                if profile {
+                    eprintln!(
+                        "[profile] transport=iclipboard method=setPrimaryClip total={}us bytes={}",
+                        t0.elapsed().as_micros(),
+                        payload.len()
+                    );
+                }
+                return Ok(());
+            }
+        }
+        let req = ApiRequest::new("Clipboard")
+            .extra_str("api_version", "2")
+            .extra_bool("set", true)
+            .stdin_payload(payload.to_vec())
+            .wait_for_cmd_exit(false);
+        invoke_api(&req).map(|_| ())
+    }
+
     pub fn start_view(
         url: &str,
         component: Option<&str>,
@@ -1168,6 +1223,55 @@ pub fn invoke_api(req: &ApiRequest) -> Result<Vec<u8>, IpcError> {
         let _ = req;
         Err(IpcError::Unavailable(
             "native Termux:API IPC requires target_os = \"android\"".to_owned(),
+        ))
+    }
+}
+
+/// Reads clipboard text via direct `android.content.IClipboard` `/dev/binder` IPC
+/// (zero Java, zero sockets), falling back transparently to `TermuxApiReceiver` / `/system/bin/cmd`.
+///
+/// # Errors
+/// Returns an [`IpcError`] on non-Android platforms or if all transport tiers fail.
+pub fn clipboard_get() -> Result<Vec<u8>, IpcError> {
+    #[cfg(any(
+        target_os = "android",
+        all(target_os = "linux", target_arch = "aarch64")
+    ))]
+    {
+        android::clipboard_get()
+    }
+    #[cfg(not(any(
+        target_os = "android",
+        all(target_os = "linux", target_arch = "aarch64")
+    )))]
+    {
+        Err(IpcError::Unavailable(
+            "native Android clipboard IPC requires Android/aarch64".to_owned(),
+        ))
+    }
+}
+
+/// Writes clipboard text via direct `android.content.IClipboard` `/dev/binder` IPC
+/// (zero Java, zero sockets), falling back transparently to `TermuxApiReceiver` / `/system/bin/cmd`.
+///
+/// # Errors
+/// Returns an [`IpcError`] on non-Android platforms or if all transport tiers fail.
+pub fn clipboard_set(payload: &[u8]) -> Result<(), IpcError> {
+    #[cfg(any(
+        target_os = "android",
+        all(target_os = "linux", target_arch = "aarch64")
+    ))]
+    {
+        android::clipboard_set(payload)
+    }
+    #[cfg(not(any(
+        target_os = "android",
+        all(target_os = "linux", target_arch = "aarch64")
+    )))]
+    {
+        let _ = payload;
+        Err(IpcError::Unavailable(
+            "native Android clipboard IPC requires Android/aarch64".to_owned(),
         ))
     }
 }

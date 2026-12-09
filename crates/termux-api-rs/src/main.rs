@@ -3,7 +3,7 @@ use std::io::{self, Read, Write};
 use std::path::Path;
 use std::process::{Command, ExitCode, Stdio};
 
-use termux_ipc::{ApiRequest, DEFAULT_TIMEOUT, invoke_api, start_service, start_view};
+use termux_ipc::{DEFAULT_TIMEOUT, clipboard_get, clipboard_set, start_service, start_view};
 
 const TERMUX_USR_BIN: &str = "/data/data/com.termux/files/usr/bin";
 
@@ -105,8 +105,7 @@ fn run_clipboard_get(args: &[String]) -> Result<(), String> {
     if !positional.is_empty() {
         return Err("termux-clipboard-get: too many arguments".to_owned());
     }
-    let req = ApiRequest::new("Clipboard").wait_for_cmd_exit(false);
-    match invoke_api(&req) {
+    match clipboard_get() {
         Ok(bytes) => {
             io::stdout()
                 .write_all(&bytes)
@@ -138,13 +137,8 @@ fn run_clipboard_set(args: &[String]) -> Result<(), String> {
         (positional.join(" ").into_bytes(), false)
     };
 
-    let req = ApiRequest::new("Clipboard")
-        .extra_str("api_version", "2")
-        .extra_bool("set", true)
-        .stdin_payload(payload.clone())
-        .wait_for_cmd_exit(false);
-    match invoke_api(&req) {
-        Ok(_) => Ok(()),
+    match clipboard_set(&payload) {
+        Ok(()) => Ok(()),
         Err(_) => fallback_stock(
             "termux-clipboard-set",
             args,

@@ -10,8 +10,11 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::parcel::{
-    INTERFACE_TX, PING_TX, ParcelBuf, SHELL_COMMAND_TX, SM_CHECK_SERVICE_TX, TF_ACCEPT_FDS,
-    classify_shell_output, decode_string16, extract_handles,
+    CLIPBOARD_GET_PRIMARY_CLIP_TX, CLIPBOARD_SET_PRIMARY_CLIP_TX, INTERFACE_TX, PING_TX,
+    POWER_ACQUIRE_WAKE_LOCK_TX, POWER_RELEASE_WAKE_LOCK_TX, ParcelBuf, SHELL_COMMAND_TX,
+    SM_CHECK_SERVICE_TX, TF_ACCEPT_FDS, build_acquire_wake_lock_parcel,
+    build_get_primary_clip_parcel, build_release_wake_lock_parcel, build_set_primary_clip_parcel,
+    classify_shell_output, decode_clip_data_text, decode_string16, extract_handles,
 };
 use crate::{BinderError, ParcelReply, PollEvents, ServiceHandle};
 
@@ -33,7 +36,8 @@ const PROT_READ: usize = 1;
 const MAP_PRIVATE: usize = 2;
 const EINTR: i32 = 4;
 
-const BINDER_MAP_SIZE: usize = 128 * 1024;
+// Matches AOSP ProcessState BINDER_VM_SIZE ((1 * 1024 * 1024) - 8192) for large clipboard replies.
+const BINDER_MAP_SIZE: usize = (1024 * 1024) - 8192;
 const BINDER_PROTOCOL_VERSION: i32 = 8;
 
 const BINDER_VERSION: usize = 0xC004_6209;
@@ -64,6 +68,8 @@ const BR_FAILED_REPLY: u32 = 0x0000_7211;
 const BR_FROZEN_REPLY: u32 = 0x0000_7212;
 const BR_ONEWAY_SPAM_SUSPECT: u32 = 0x0000_7213;
 const BR_TRANSACTION_PENDING_FROZEN: u32 = 0x0000_7214;
+
+static WAKE_LOCK_TOKEN_ANCHOR: u8 = 0xA5;
 
 #[repr(C)]
 #[derive(Default)]
@@ -716,6 +722,100 @@ impl RawBinderClient {
         res
     }
 
+    pub fn get_primary_clip_text(
+        &self,
+        clipboard: ServiceHandle,
+        package: &str,
+        user_id: i32,
+    ) -> Result<Option<String>, BinderError> {
+        let parcel =
+            build_get_primary_clip_parcel(package, user_id).map_err(BinderError::Protocol)?;
+        let reply = self.transact_raw(
+            clipboard,
+            CLIPBOARD_GET_PRIMARY_CLIP_TX,
+            TF_ACCEPT_FDS,
+            &parcel,
+        )?;
+        let res = self
+            .mmap_slice(reply.data_buffer, reply.data_size)
+            .and_then(|slice| {
+                if let Some(code_bytes) = slice.get(0..4) {
+                    let exc = i32::from_le_bytes([
+                        code_bytes[0],
+                        code_bytes[1],
+                        code_bytes[2],
+                        code_bytes[3],
+                    ]);
+                    if exc != 0 {
+                        return Err(BinderError::RemoteException(exc));
+                    }
+                }
+                decode_clip_data_text(slice).map_err(BinderError::Protocol)
+            });
+        self.defer_or_free_buffer(reply.data_buffer);
+        res
+    }
+
+    pub fn set_primary_clip_text(
+        &self,
+        clipboard: ServiceHandle,
+        text: &str,
+        package: &str,
+        user_id: i32,
+    ) -> Result<(), BinderError> {
+        let parcel =
+            build_set_primary_clip_parcel(text, package, user_id).map_err(BinderError::Protocol)?;
+        let reply = self.transact_raw(
+            clipboard,
+            CLIPBOARD_SET_PRIMARY_CLIP_TX,
+            TF_ACCEPT_FDS,
+            &parcel,
+        )?;
+        let res = self.check_no_exception(&reply);
+        self.defer_or_free_buffer(reply.data_buffer);
+        res
+    }
+
+    pub fn acquire_wake_lock(
+        &self,
+        power: ServiceHandle,
+        token: u64,
+        tag: &str,
+        package: &str,
+    ) -> Result<(), BinderError> {
+        let parcel =
+            build_acquire_wake_lock_parcel(token, tag, package).map_err(BinderError::Protocol)?;
+        let reply = self.transact_raw(power, POWER_ACQUIRE_WAKE_LOCK_TX, TF_ACCEPT_FDS, &parcel)?;
+        let res = self.check_no_exception(&reply);
+        self.defer_or_free_buffer(reply.data_buffer);
+        res
+    }
+
+    pub fn release_wake_lock(&self, power: ServiceHandle, token: u64) -> Result<(), BinderError> {
+        let parcel = build_release_wake_lock_parcel(token).map_err(BinderError::Protocol)?;
+        let reply = self.transact_raw(power, POWER_RELEASE_WAKE_LOCK_TX, TF_ACCEPT_FDS, &parcel)?;
+        let res = self.check_no_exception(&reply);
+        self.defer_or_free_buffer(reply.data_buffer);
+        res
+    }
+
+    fn check_no_exception(&self, reply: &BinderTransactionData) -> Result<(), BinderError> {
+        let slice = self.mmap_slice(reply.data_buffer, reply.data_size)?;
+        let status_bytes = slice
+            .get(0..4)
+            .ok_or(BinderError::Protocol("short Binder reply"))?;
+        let exc = i32::from_le_bytes([
+            status_bytes[0],
+            status_bytes[1],
+            status_bytes[2],
+            status_bytes[3],
+        ]);
+        if exc != 0 {
+            return Err(BinderError::RemoteException(exc));
+        }
+        Ok(())
+    }
+
     fn drain_diag_pipe(&self, out: &mut [u8]) -> usize {
         let mut total = 0_usize;
         while total < out.len() {
@@ -724,7 +824,6 @@ impl RawBinderClient {
                 Ok(n) => total += n,
             }
         }
-        // Drain any remaining bytes beyond `out.len()` so subsequent calls start clean.
         if total == out.len() {
             let mut scratch = [0_u8; 256];
             while matches!(sys_read(self.diag_pipe[0], &mut scratch), Ok(n) if n > 0) {}
@@ -760,26 +859,13 @@ impl RawBinderClient {
         parcel.write_null_binder();
 
         let reply = self.transact_raw(handle, SHELL_COMMAND_TX, TF_ACCEPT_FDS, &parcel)?;
-        let exc = {
-            let slice = self.mmap_slice(reply.data_buffer, reply.data_size)?;
-            let status_bytes = slice.get(0..4).ok_or(BinderError::Protocol(
-                "short SHELL_COMMAND_TRANSACTION reply",
-            ))?;
-            i32::from_le_bytes([
-                status_bytes[0],
-                status_bytes[1],
-                status_bytes[2],
-                status_bytes[3],
-            ])
-        };
+        let status_res = self.check_no_exception(&reply);
         self.defer_or_free_buffer(reply.data_buffer);
 
         let mut diag_buf = [0_u8; 512];
         let diag_len = self.drain_diag_pipe(&mut diag_buf);
 
-        if exc != 0 {
-            return Err(BinderError::RemoteException(exc));
-        }
+        status_res?;
         classify_shell_output(&diag_buf[..diag_len]).map_err(BinderError::CommandFailed)
     }
 }
@@ -801,48 +887,91 @@ impl Drop for RawBinderClient {
     }
 }
 
-struct CachedActivity {
+struct CachedSession {
     client: RawBinderClient,
-    activity: ServiceHandle,
+    activity: Option<ServiceHandle>,
+    clipboard: Option<ServiceHandle>,
+    power: Option<ServiceHandle>,
 }
 
-impl CachedActivity {
+impl CachedSession {
     fn open() -> Result<Self, BinderError> {
-        let client = RawBinderClient::open()?;
-        let activity = client.check_service("activity")?;
-        Ok(Self { client, activity })
+        Ok(Self {
+            client: RawBinderClient::open()?,
+            activity: None,
+            clipboard: None,
+            power: None,
+        })
+    }
+
+    fn activity(&mut self) -> Result<ServiceHandle, BinderError> {
+        if let Some(h) = self.activity {
+            return Ok(h);
+        }
+        let h = self.client.check_service("activity")?;
+        self.activity = Some(h);
+        Ok(h)
+    }
+
+    fn clipboard(&mut self) -> Result<ServiceHandle, BinderError> {
+        if let Some(h) = self.clipboard {
+            return Ok(h);
+        }
+        let h = self.client.check_service("clipboard")?;
+        self.clipboard = Some(h);
+        Ok(h)
+    }
+
+    fn power(&mut self) -> Result<ServiceHandle, BinderError> {
+        if let Some(h) = self.power {
+            return Ok(h);
+        }
+        let h = self.client.check_service("power")?;
+        self.power = Some(h);
+        Ok(h)
     }
 }
 
-impl Drop for CachedActivity {
+impl Drop for CachedSession {
     fn drop(&mut self) {
-        self.client.release_handle(self.activity);
+        if let Some(h) = self.activity.take() {
+            self.client.release_handle(h);
+        }
+        if let Some(h) = self.clipboard.take() {
+            self.client.release_handle(h);
+        }
+        if let Some(h) = self.power.take() {
+            self.client.release_handle(h);
+        }
     }
 }
 
-static GLOBAL_ACTIVITY: OnceLock<Mutex<Option<CachedActivity>>> = OnceLock::new();
+static GLOBAL_SESSION: OnceLock<Mutex<Option<CachedSession>>> = OnceLock::new();
 
-pub fn shell_activity_aarch64(args: &[&str]) -> Result<(), BinderError> {
-    let mutex = GLOBAL_ACTIVITY.get_or_init(|| Mutex::new(None));
+fn with_session<T, F>(mut op: F) -> Result<T, BinderError>
+where
+    F: FnMut(&mut CachedSession) -> Result<T, BinderError>,
+{
+    let mutex = GLOBAL_SESSION.get_or_init(|| Mutex::new(None));
     let mut guard = mutex
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
 
     if guard.is_none() {
-        *guard = Some(CachedActivity::open()?);
+        *guard = Some(CachedSession::open()?);
     }
 
-    let first_try = match guard.as_ref() {
-        Some(cached) => cached.client.shell_command_strs(cached.activity, args),
+    let first_try = match guard.as_mut() {
+        Some(session) => op(session),
         None => return Err(BinderError::Unavailable("binder cache empty".to_owned())),
     };
 
     match first_try {
-        Ok(()) => Ok(()),
+        Ok(val) => Ok(val),
         Err(BinderError::Unavailable(_)) => {
             *guard = None;
-            let fresh = CachedActivity::open()?;
-            let retry = fresh.client.shell_command_strs(fresh.activity, args);
+            let mut fresh = CachedSession::open()?;
+            let retry = op(&mut fresh);
             if retry.is_ok() {
                 *guard = Some(fresh);
             }
@@ -850,4 +979,51 @@ pub fn shell_activity_aarch64(args: &[&str]) -> Result<(), BinderError> {
         }
         Err(err) => Err(err),
     }
+}
+
+fn wake_lock_token() -> u64 {
+    u64::try_from((&raw const WAKE_LOCK_TOKEN_ANCHOR).addr()).unwrap_or(1)
+}
+
+pub fn shell_activity_aarch64(args: &[&str]) -> Result<(), BinderError> {
+    with_session(|session| {
+        let handle = session.activity()?;
+        session.client.shell_command_strs(handle, args)
+    })
+}
+
+pub fn clipboard_get_aarch64(package: &str, user_id: i32) -> Result<Option<String>, BinderError> {
+    with_session(|session| {
+        let handle = session.clipboard()?;
+        session
+            .client
+            .get_primary_clip_text(handle, package, user_id)
+    })
+}
+
+pub fn clipboard_set_aarch64(text: &str, package: &str, user_id: i32) -> Result<(), BinderError> {
+    with_session(|session| {
+        let handle = session.clipboard()?;
+        session
+            .client
+            .set_primary_clip_text(handle, text, package, user_id)
+    })
+}
+
+pub fn wake_lock_acquire_aarch64(tag: &str, package: &str) -> Result<(), BinderError> {
+    let token = wake_lock_token();
+    with_session(|session| {
+        let handle = session.power()?;
+        session
+            .client
+            .acquire_wake_lock(handle, token, tag, package)
+    })
+}
+
+pub fn wake_lock_release_aarch64() -> Result<(), BinderError> {
+    let token = wake_lock_token();
+    with_session(|session| {
+        let handle = session.power()?;
+        session.client.release_wake_lock(handle, token)
+    })
 }

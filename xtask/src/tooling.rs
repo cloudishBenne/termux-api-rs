@@ -7,11 +7,12 @@ use std::process::{Command, Stdio};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
-pub const ANDROID_TARGET: &str = "aarch64-linux-android";
+pub const ANDROID_TARGET: &str = "aarch64-unknown-linux-musl";
 const ELF_MAGIC: [u8; 4] = *b"\x7fELF";
 const ELF_CLASS_64: u8 = 2;
 const ELF_DATA_LSB: u8 = 1;
 const ELF_MACHINE_AARCH64: u16 = 183;
+const PT_INTERP: u32 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeployTarget {
@@ -68,102 +69,102 @@ fn capture_cmd(mut command: Command) -> Result<String, String> {
         .map_err(|err| format!("non-UTF-8 output from {display}: {err}"))
 }
 
-fn parse_version_key(name: &str) -> Vec<u64> {
-    name.split('.')
-        .map(|part| part.parse::<u64>().unwrap_or(0))
-        .collect()
-}
-
-pub fn find_android_ndk_bin() -> Result<PathBuf, String> {
-    let suffix = Path::new("toolchains/llvm/prebuilt/linux-x86_64/bin");
-
-    if let Some(ndk_home) = env::var("ANDROID_NDK_HOME")
-        .ok()
-        .filter(|value| !value.trim().is_empty())
-    {
-        let bin = PathBuf::from(&ndk_home).join(suffix);
-        if bin.is_dir() {
-            return Ok(bin);
-        }
-        return Err(format!(
-            "ANDROID_NDK_HOME is set to {ndk_home:?} but {} does not exist",
-            bin.display()
-        ));
-    }
-
-    let home = env::var("HOME").map_err(|_| "HOME environment variable is not set".to_owned())?;
-    let ndk_root = PathBuf::from(home).join("Android/Sdk/ndk");
-    let entries = fs::read_dir(&ndk_root).map_err(|err| {
+pub fn find_rust_lld() -> Result<PathBuf, String> {
+    let mut cmd = Command::new("rustc");
+    cmd.args(["--print", "sysroot"]);
+    let sysroot = capture_cmd(cmd)?;
+    let lib_root = PathBuf::from(sysroot.trim()).join("lib/rustlib");
+    let entries = fs::read_dir(&lib_root).map_err(|err| {
         format!(
-            "cannot locate Android NDK (set ANDROID_NDK_HOME or install under {}): {err}",
-            ndk_root.display()
+            "cannot inspect rustlib directory {}: {err}",
+            lib_root.display()
         )
     })?;
-
-    let mut candidates: Vec<(Vec<u64>, String, PathBuf)> = Vec::new();
     for entry in entries.flatten() {
-        let bin = entry.path().join(suffix);
-        if bin.is_dir() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            candidates.push((parse_version_key(&name), name, bin));
+        let candidate = entry.path().join("bin/rust-lld");
+        if candidate.is_file() {
+            return Ok(candidate);
         }
     }
-
-    candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    candidates.pop().map(|(_, _, bin)| bin).ok_or_else(|| {
-        format!(
-            "no valid Android NDK toolchain found under {}",
-            ndk_root.display()
-        )
-    })
+    Err(format!(
+        "rust-lld not found under {} (install rustup target {ANDROID_TARGET})",
+        lib_root.display()
+    ))
 }
 
-fn apply_android_ndk_env(cmd: &mut Command, ndk_bin: &Path) -> Result<(), String> {
-    let api = env::var("ANDROID_API_LEVEL").unwrap_or_else(|_| "24".to_owned());
-    let clang = ndk_bin.join(format!("aarch64-linux-android{api}-clang"));
-    let clangxx = ndk_bin.join(format!("aarch64-linux-android{api}-clang++"));
-    let ar = ndk_bin.join("llvm-ar");
-    let ranlib = ndk_bin.join("llvm-ranlib");
-
-    if !clang.is_file() {
-        return Err(format!(
-            "Android NDK clang not found at {}",
-            clang.display()
-        ));
-    }
-
-    cmd.env("CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER", &clang)
-        .env("CC_aarch64_linux_android", &clang)
-        .env("CXX_aarch64_linux_android", &clangxx)
-        .env("AR_aarch64_linux_android", &ar)
-        .env("RANLIB_aarch64_linux_android", &ranlib);
-    Ok(())
+fn apply_static_android_env(cmd: &mut Command, rust_lld: &Path) {
+    let rustflags = [
+        "-C",
+        "linker-flavor=ld.lld",
+        "-C",
+        "target-feature=+crt-static",
+        "-C",
+        "link-self-contained=yes",
+        "-C",
+        "link-arg=-z",
+        "-C",
+        "link-arg=max-page-size=16384",
+    ]
+    .join(" ");
+    cmd.env("CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER", rust_lld)
+        .env(
+            "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS",
+            rustflags,
+        );
 }
 
-pub fn verify_elf_aarch64_bytes(header: &[u8]) -> Result<(), String> {
-    if header.len() < 20 {
+pub fn verify_elf_aarch64_static_bytes(bytes: &[u8]) -> Result<(), String> {
+    if bytes.len() < 64 {
         return Err(format!(
-            "binary too small for ELF header ({} bytes)",
-            header.len()
+            "binary too small for ELF64 header ({} bytes)",
+            bytes.len()
         ));
     }
-    if header[0..4] != ELF_MAGIC {
+    if bytes[0..4] != ELF_MAGIC {
         return Err("file is not an ELF binary".to_owned());
     }
-    if header[4] != ELF_CLASS_64 {
-        return Err(format!("expected ELF64 (class 2), got class {}", header[4]));
+    if bytes[4] != ELF_CLASS_64 {
+        return Err(format!("expected ELF64 (class 2), got class {}", bytes[4]));
     }
-    if header[5] != ELF_DATA_LSB {
+    if bytes[5] != ELF_DATA_LSB {
         return Err(format!(
             "expected little-endian ELF (data 1), got {}",
-            header[5]
+            bytes[5]
         ));
     }
-    let machine = u16::from_le_bytes([header[18], header[19]]);
+    let machine = u16::from_le_bytes([bytes[18], bytes[19]]);
     if machine != ELF_MACHINE_AARCH64 {
         return Err(format!(
             "expected EM_AARCH64 ({ELF_MACHINE_AARCH64}), got e_machine={machine}"
         ));
+    }
+    let phoff = usize::try_from(u64::from_le_bytes([
+        bytes[32], bytes[33], bytes[34], bytes[35], bytes[36], bytes[37], bytes[38], bytes[39],
+    ]))
+    .map_err(|_| "ELF e_phoff overflow".to_owned())?;
+    let phentsize = usize::from(u16::from_le_bytes([bytes[54], bytes[55]]));
+    let phnum = usize::from(u16::from_le_bytes([bytes[56], bytes[57]]));
+    if phentsize < 4 {
+        return Err(format!("invalid ELF e_phentsize={phentsize}"));
+    }
+    for i in 0..phnum {
+        let start = phoff
+            .checked_add(i.saturating_mul(phentsize))
+            .ok_or_else(|| "ELF program header offset overflow".to_owned())?;
+        let Some(p_type_bytes) = bytes.get(start..start + 4) else {
+            return Err("truncated ELF program header table".to_owned());
+        };
+        let p_type = u32::from_le_bytes([
+            p_type_bytes[0],
+            p_type_bytes[1],
+            p_type_bytes[2],
+            p_type_bytes[3],
+        ]);
+        if p_type == PT_INTERP {
+            return Err(
+                "binary contains PT_INTERP (expected static ELF without linker64)".to_owned(),
+            );
+        }
     }
     Ok(())
 }
@@ -171,15 +172,17 @@ pub fn verify_elf_aarch64_bytes(header: &[u8]) -> Result<(), String> {
 pub fn verify_elf_aarch64_file(path: &Path) -> Result<(), String> {
     let mut file =
         File::open(path).map_err(|err| format!("failed to open {}: {err}", path.display()))?;
-    let mut header = [0_u8; 20];
-    file.read_exact(&mut header)
-        .map_err(|err| format!("failed to read ELF header of {}: {err}", path.display()))?;
-    verify_elf_aarch64_bytes(&header)
-        .map_err(|err| format!("{} failed AArch64 ELF check: {err}", path.display()))
+    let mut buf = vec![0_u8; 4096];
+    let n = file
+        .read(&mut buf)
+        .map_err(|err| format!("failed to read ELF headers of {}: {err}", path.display()))?;
+    buf.truncate(n);
+    verify_elf_aarch64_static_bytes(&buf)
+        .map_err(|err| format!("{} failed static AArch64 ELF check: {err}", path.display()))
 }
 
 pub fn android_clippy(root: &Path, packages: &[&str]) -> Result<(), String> {
-    let ndk_bin = find_android_ndk_bin()?;
+    let rust_lld = find_rust_lld()?;
     let mut cmd = Command::new("cargo");
     cmd.current_dir(root)
         .args(["clippy", "--target", ANDROID_TARGET]);
@@ -187,26 +190,29 @@ pub fn android_clippy(root: &Path, packages: &[&str]) -> Result<(), String> {
         cmd.args(["-p", pkg]);
     }
     cmd.args(["--all-targets", "--", "-D", "warnings"]);
-    apply_android_ndk_env(&mut cmd, &ndk_bin)?;
+    apply_static_android_env(&mut cmd, &rust_lld);
     run_cmd(cmd)
 }
 
 pub fn android_build(root: &Path, packages: &[&str]) -> Result<PathBuf, String> {
-    let ndk_bin = find_android_ndk_bin()?;
+    let rust_lld = find_rust_lld()?;
     let mut cmd = Command::new("cargo");
     cmd.current_dir(root)
         .args(["build", "--release", "--target", ANDROID_TARGET]);
     for pkg in packages {
         cmd.args(["-p", pkg]);
     }
-    apply_android_ndk_env(&mut cmd, &ndk_bin)?;
+    apply_static_android_env(&mut cmd, &rust_lld);
     run_cmd(cmd)?;
 
     let out_dir = root.join("target").join(ANDROID_TARGET).join("release");
     for pkg in packages {
         let bin = out_dir.join(pkg);
         verify_elf_aarch64_file(&bin)?;
-        println!("verified ELF64 AArch64: {}", bin.display());
+        println!(
+            "verified static ELF64 AArch64 (0 PT_INTERP): {}",
+            bin.display()
+        );
     }
     Ok(out_dir)
 }
@@ -383,28 +389,30 @@ pub fn deps_check(root: &Path, strict: bool) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{DeployTarget, parse_version_key, validate_ssh_host, verify_elf_aarch64_bytes};
+    use super::{DeployTarget, PT_INTERP, validate_ssh_host, verify_elf_aarch64_static_bytes};
 
     #[test]
-    fn elf_aarch64_header_validation_is_fail_closed() {
-        let mut valid = [0_u8; 20];
+    fn elf_aarch64_static_header_validation_is_fail_closed() {
+        let mut valid = [0_u8; 128];
         valid[0..4].copy_from_slice(b"\x7fELF");
         valid[4] = 2;
         valid[5] = 1;
         valid[18..20].copy_from_slice(&183_u16.to_le_bytes());
-        assert!(verify_elf_aarch64_bytes(&valid).is_ok());
+        valid[32..40].copy_from_slice(&64_u64.to_le_bytes());
+        valid[54..56].copy_from_slice(&56_u16.to_le_bytes());
+        valid[56..58].copy_from_slice(&1_u16.to_le_bytes());
+        valid[64..68].copy_from_slice(&1_u32.to_le_bytes()); // PT_LOAD
+        assert!(verify_elf_aarch64_static_bytes(&valid).is_ok());
+
+        let mut dynamic = valid;
+        dynamic[64..68].copy_from_slice(&PT_INTERP.to_le_bytes());
+        assert!(verify_elf_aarch64_static_bytes(&dynamic).is_err());
 
         let mut x86_64 = valid;
         x86_64[18..20].copy_from_slice(&62_u16.to_le_bytes());
-        assert!(verify_elf_aarch64_bytes(&x86_64).is_err());
+        assert!(verify_elf_aarch64_static_bytes(&x86_64).is_err());
 
-        assert!(verify_elf_aarch64_bytes(b"not an elf").is_err());
-    }
-
-    #[test]
-    fn ndk_version_keys_sort_numerically() {
-        assert!(parse_version_key("29.0.14206865") > parse_version_key("26.3.11579264"));
-        assert!(parse_version_key("29.0.1") > parse_version_key("9.0.99"));
+        assert!(verify_elf_aarch64_static_bytes(b"not an elf").is_err());
     }
 
     #[test]

@@ -1,12 +1,16 @@
 //! Zero-dependency pure-Rust Android `/dev/binder` client and Linux syscall primitives.
 //!
-//! On `aarch64-linux-android`, talks directly to `/dev/binder` via inline `svc #0`
-//! syscalls (`0` external crates, `0` `libc`, `0` `libbinder_ndk.so`, `0` Termux dependencies).
+//! On `aarch64` Linux/Android targets (including static `aarch64-unknown-linux-musl` binaries
+//! with zero `linker64` / `LD_PRELOAD` overhead), talks directly to `/dev/binder` via inline
+//! `svc #0` syscalls (`0` external crates, `0` `libc`, `0` `libbinder_ndk.so`, `0` Termux deps).
 
 #[forbid(unsafe_code)]
 pub mod parcel;
 
-#[cfg(all(target_os = "android", target_arch = "aarch64"))]
+#[cfg(all(
+    target_arch = "aarch64",
+    any(target_os = "android", target_os = "linux")
+))]
 mod sys;
 
 use std::error::Error;
@@ -38,7 +42,9 @@ pub enum BinderError {
 impl fmt::Display for BinderError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Unsupported => write!(f, "direct /dev/binder requires aarch64-linux-android"),
+            Self::Unsupported => {
+                write!(f, "direct /dev/binder requires aarch64 Linux/Android")
+            }
             Self::Unavailable(msg) => write!(f, "binder unavailable: {msg}"),
             Self::Protocol(msg) => write!(f, "binder wire protocol error: {msg}"),
             Self::RemoteException(code) => write!(f, "binder remote exception code {code}"),
@@ -51,7 +57,10 @@ impl Error for BinderError {}
 
 /// Standalone `/dev/binder` session capable of talking to any Android system service.
 pub struct BinderClient {
-    #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+    #[cfg(all(
+        target_arch = "aarch64",
+        any(target_os = "android", target_os = "linux")
+    ))]
     inner: sys::RawBinderClient,
 }
 
@@ -62,7 +71,10 @@ impl fmt::Debug for BinderClient {
 }
 
 #[cfg_attr(
-    not(all(target_os = "android", target_arch = "aarch64")),
+    not(all(
+        target_arch = "aarch64",
+        any(target_os = "android", target_os = "linux")
+    )),
     allow(clippy::unused_self)
 )]
 impl BinderClient {
@@ -71,13 +83,19 @@ impl BinderClient {
     /// # Errors
     /// Returns [`BinderError`] if unsupported on this target or `/dev/binder` fails to initialize.
     pub fn open() -> Result<Self, BinderError> {
-        #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+        #[cfg(all(
+            target_arch = "aarch64",
+            any(target_os = "android", target_os = "linux")
+        ))]
         {
             Ok(Self {
                 inner: sys::RawBinderClient::open()?,
             })
         }
-        #[cfg(not(all(target_os = "android", target_arch = "aarch64")))]
+        #[cfg(not(all(
+            target_arch = "aarch64",
+            any(target_os = "android", target_os = "linux")
+        )))]
         {
             Err(BinderError::Unsupported)
         }
@@ -88,11 +106,17 @@ impl BinderClient {
     /// # Errors
     /// Returns [`BinderError`] if the transaction fails or the service is not registered.
     pub fn check_service(&self, name: &str) -> Result<ServiceHandle, BinderError> {
-        #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+        #[cfg(all(
+            target_arch = "aarch64",
+            any(target_os = "android", target_os = "linux")
+        ))]
         {
             self.inner.check_service(name)
         }
-        #[cfg(not(all(target_os = "android", target_arch = "aarch64")))]
+        #[cfg(not(all(
+            target_arch = "aarch64",
+            any(target_os = "android", target_os = "linux")
+        )))]
         {
             let _ = name;
             Err(BinderError::Unsupported)
@@ -104,11 +128,17 @@ impl BinderClient {
     /// # Errors
     /// Returns [`BinderError`] if the remote binder is dead or unreachable.
     pub fn ping(&self, handle: ServiceHandle) -> Result<(), BinderError> {
-        #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+        #[cfg(all(
+            target_arch = "aarch64",
+            any(target_os = "android", target_os = "linux")
+        ))]
         {
             self.inner.ping(handle)
         }
-        #[cfg(not(all(target_os = "android", target_arch = "aarch64")))]
+        #[cfg(not(all(
+            target_arch = "aarch64",
+            any(target_os = "android", target_os = "linux")
+        )))]
         {
             let _ = handle;
             Err(BinderError::Unsupported)
@@ -120,11 +150,17 @@ impl BinderClient {
     /// # Errors
     /// Returns [`BinderError`] if the transaction fails or the returned `String16` is malformed.
     pub fn interface_descriptor(&self, handle: ServiceHandle) -> Result<String, BinderError> {
-        #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+        #[cfg(all(
+            target_arch = "aarch64",
+            any(target_os = "android", target_os = "linux")
+        ))]
         {
             self.inner.interface_descriptor(handle)
         }
-        #[cfg(not(all(target_os = "android", target_arch = "aarch64")))]
+        #[cfg(not(all(
+            target_arch = "aarch64",
+            any(target_os = "android", target_os = "linux")
+        )))]
         {
             let _ = handle;
             Err(BinderError::Unsupported)
@@ -142,11 +178,17 @@ impl BinderClient {
         flags: u32,
         parcel: &parcel::ParcelBuf,
     ) -> Result<ParcelReply, BinderError> {
-        #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+        #[cfg(all(
+            target_arch = "aarch64",
+            any(target_os = "android", target_os = "linux")
+        ))]
         {
             self.inner.transact(handle, code, flags, parcel)
         }
-        #[cfg(not(all(target_os = "android", target_arch = "aarch64")))]
+        #[cfg(not(all(
+            target_arch = "aarch64",
+            any(target_os = "android", target_os = "linux")
+        )))]
         {
             let _ = (handle, code, flags, parcel);
             Err(BinderError::Unsupported)
@@ -158,11 +200,30 @@ impl BinderClient {
     /// # Errors
     /// Returns [`BinderError`] on Binder failure, remote exception, or error output diagnostic.
     pub fn shell_command(&self, handle: ServiceHandle, args: &[String]) -> Result<(), BinderError> {
-        #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        self.shell_command_strs(handle, &refs)
+    }
+
+    /// Zero-allocation `&str` variant of [`Self::shell_command`].
+    ///
+    /// # Errors
+    /// Returns [`BinderError`] on Binder failure, remote exception, or error output diagnostic.
+    pub fn shell_command_strs(
+        &self,
+        handle: ServiceHandle,
+        args: &[&str],
+    ) -> Result<(), BinderError> {
+        #[cfg(all(
+            target_arch = "aarch64",
+            any(target_os = "android", target_os = "linux")
+        ))]
         {
-            self.inner.shell_command(handle, args)
+            self.inner.shell_command_strs(handle, args)
         }
-        #[cfg(not(all(target_os = "android", target_arch = "aarch64")))]
+        #[cfg(not(all(
+            target_arch = "aarch64",
+            any(target_os = "android", target_os = "linux")
+        )))]
         {
             let _ = (handle, args);
             Err(BinderError::Unsupported)
@@ -171,11 +232,17 @@ impl BinderClient {
 
     /// Releases a previously acquired [`ServiceHandle`] (`BC_RELEASE` + `BC_DECREFS`).
     pub fn release_handle(&self, handle: ServiceHandle) {
-        #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+        #[cfg(all(
+            target_arch = "aarch64",
+            any(target_os = "android", target_os = "linux")
+        ))]
         {
             self.inner.release_handle(handle);
         }
-        #[cfg(not(all(target_os = "android", target_arch = "aarch64")))]
+        #[cfg(not(all(
+            target_arch = "aarch64",
+            any(target_os = "android", target_os = "linux")
+        )))]
         {
             let _ = handle;
         }
@@ -218,16 +285,22 @@ impl PollEvents {
 /// Returns `true` when the current target supports direct `svc #0` `/dev/binder` IPC.
 #[must_use]
 pub const fn is_supported() -> bool {
-    cfg!(all(target_os = "android", target_arch = "aarch64"))
+    cfg!(all(
+        target_arch = "aarch64",
+        any(target_os = "android", target_os = "linux")
+    ))
 }
 
-/// Fills `buf` with OS-grade cryptographic randomness (`SYS_GETRANDOM` on `AArch64` Android,
+/// Fills `buf` with OS-grade cryptographic randomness (`SYS_GETRANDOM` on `AArch64` Linux/Android,
 /// falling back to `/dev/urandom`).
 ///
 /// # Errors
 /// Returns [`BinderError::Unavailable`] if neither kernel CSPRNG source succeeds.
 pub fn fill_random(buf: &mut [u8]) -> Result<(), BinderError> {
-    #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+    #[cfg(all(
+        target_arch = "aarch64",
+        any(target_os = "android", target_os = "linux")
+    ))]
     {
         if sys::fill_random_aarch64(buf).is_ok() {
             return Ok(());
@@ -246,11 +319,27 @@ pub fn fill_random(buf: &mut [u8]) -> Result<(), BinderError> {
 /// Returns [`BinderError`] if unsupported, `/dev/binder` cannot be reached, or `system_server`
 /// reports an exception or error diagnostic.
 pub fn shell_activity(args: &[String]) -> Result<(), BinderError> {
-    #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    shell_activity_strs(&refs)
+}
+
+/// Zero-allocation `&str` variant of [`shell_activity`].
+///
+/// # Errors
+/// Returns [`BinderError`] if unsupported, `/dev/binder` cannot be reached, or `system_server`
+/// reports an exception or error diagnostic.
+pub fn shell_activity_strs(args: &[&str]) -> Result<(), BinderError> {
+    #[cfg(all(
+        target_arch = "aarch64",
+        any(target_os = "android", target_os = "linux")
+    ))]
     {
         sys::shell_activity_aarch64(args)
     }
-    #[cfg(not(all(target_os = "android", target_arch = "aarch64")))]
+    #[cfg(not(all(
+        target_arch = "aarch64",
+        any(target_os = "android", target_os = "linux")
+    )))]
     {
         let _ = args;
         Err(BinderError::Unsupported)
@@ -267,11 +356,17 @@ pub fn poll_fds(
     fd1: Option<(std::os::fd::BorrowedFd<'_>, PollEvents)>,
     timeout: Duration,
 ) -> io::Result<(PollEvents, PollEvents)> {
-    #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+    #[cfg(all(
+        target_arch = "aarch64",
+        any(target_os = "android", target_os = "linux")
+    ))]
     {
         sys::poll_fds_aarch64(fd0, fd1, timeout)
     }
-    #[cfg(not(all(target_os = "android", target_arch = "aarch64")))]
+    #[cfg(not(all(
+        target_arch = "aarch64",
+        any(target_os = "android", target_os = "linux")
+    )))]
     {
         let _ = (fd0, fd1, timeout);
         Err(io::Error::from(io::ErrorKind::Unsupported))

@@ -1,10 +1,11 @@
-//! Encapsulated `aarch64-linux-android` raw `svc #0` syscalls and `/dev/binder` client.
+//! Encapsulated `aarch64` Linux/Android raw `svc #0` syscalls and `/dev/binder` client.
 
 #![allow(unsafe_code)]
 
 use std::arch::asm;
 use std::io;
 use std::os::fd::{AsRawFd, BorrowedFd};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -315,13 +316,15 @@ pub fn poll_fds_aarch64(
 pub struct RawBinderClient {
     fd: i32,
     devnull_fd: i32,
+    diag_pipe: [i32; 2],
     map_addr: usize,
     map_len: usize,
+    pending_free: AtomicU64,
 }
 
-enum ReadAction {
+enum RawReplyAction {
     Continue,
-    Replied(ParcelReply),
+    Replied(BinderTransactionData),
 }
 
 impl RawBinderClient {
@@ -366,11 +369,23 @@ impl RawBinderClient {
             }
         };
 
+        let diag_pipe = match sys_pipe2(O_CLOEXEC | O_NONBLOCK) {
+            Ok(fds) => fds,
+            Err(e) => {
+                sys_munmap(map_addr, BINDER_MAP_SIZE);
+                sys_close(devnull_fd);
+                sys_close(fd);
+                return Err(BinderError::Unavailable(format!("pipe2 errno {e}")));
+            }
+        };
+
         Ok(Self {
             fd,
             devnull_fd,
+            diag_pipe,
             map_addr,
             map_len: BINDER_MAP_SIZE,
+            pending_free: AtomicU64::new(0),
         })
     }
 
@@ -394,7 +409,7 @@ impl RawBinderClient {
         let size = usize::try_from(len).map_err(|_| BinderError::Protocol("size overflow"))?;
         let ptr = std::ptr::with_exposed_provenance::<u8>(self.map_addr.saturating_add(offset));
         // SAFETY: Bounds-checked within `[self.map_addr .. self.map_addr + self.map_len]`
-        // and copied out before `BC_FREE_BUFFER` releases the kernel buffer.
+        // and read before `BC_FREE_BUFFER` releases the kernel buffer.
         let slice = unsafe { std::slice::from_raw_parts(ptr, size) };
         Ok(slice)
     }
@@ -403,21 +418,54 @@ impl RawBinderClient {
         if cmds.is_empty() {
             return;
         }
-        let Ok(write_size) = u64::try_from(cmds.len()) else {
+        let mut pos = 0_usize;
+        while pos < cmds.len() {
+            let rem = &cmds[pos..];
+            let Ok(write_size) = u64::try_from(rem.len()) else {
+                return;
+            };
+            let Ok(write_buffer) = u64::try_from(rem.as_ptr().addr()) else {
+                return;
+            };
+            let mut bwr = BinderWriteRead {
+                write_size,
+                write_buffer,
+                ..Default::default()
+            };
+            match sys_ioctl(self.fd, BINDER_WRITE_READ, (&raw mut bwr).addr()) {
+                Ok(_) => {
+                    let consumed = usize::try_from(bwr.write_consumed).unwrap_or(0);
+                    if consumed == 0 {
+                        return;
+                    }
+                    pos = pos.saturating_add(consumed);
+                }
+                Err(EINTR) => {
+                    pos = pos.saturating_add(usize::try_from(bwr.write_consumed).unwrap_or(0));
+                }
+                Err(_) => return,
+            }
+        }
+    }
+
+    fn defer_or_free_buffer(&self, buffer_addr: u64) {
+        if buffer_addr == 0 {
             return;
-        };
-        let Ok(write_buffer) = u64::try_from(cmds.as_ptr().addr()) else {
-            return;
-        };
-        let mut bwr = BinderWriteRead {
-            write_size,
-            write_buffer,
-            ..Default::default()
-        };
-        let _ = sys_ioctl(self.fd, BINDER_WRITE_READ, (&raw mut bwr).addr());
+        }
+        let prev = self.pending_free.swap(buffer_addr, Ordering::AcqRel);
+        if prev != 0 {
+            let mut cmds = [0_u8; 12];
+            cmds[0..4].copy_from_slice(&BC_FREE_BUFFER.to_le_bytes());
+            cmds[4..12].copy_from_slice(&prev.to_le_bytes());
+            self.write_commands(&cmds);
+        }
     }
 
     fn acquire_handles_and_free(&self, handles: &[u32], buffer_addr: u64) {
+        if handles.is_empty() {
+            self.defer_or_free_buffer(buffer_addr);
+            return;
+        }
         let mut cmds = Vec::with_capacity(handles.len() * 16 + 12);
         for &handle in handles {
             cmds.extend_from_slice(&BC_INCREFS.to_le_bytes());
@@ -444,7 +492,7 @@ impl RawBinderClient {
         self.write_commands(&cmds);
     }
 
-    fn parse_read_buffer(&self, rbuf: &[u8]) -> Result<ReadAction, BinderError> {
+    fn parse_read_buffer(rbuf: &[u8]) -> Result<RawReplyAction, BinderError> {
         let txn_size = std::mem::size_of::<BinderTransactionData>();
         let mut pos = 0_usize;
         while let Some(cmd_bytes) = rbuf.get(pos..pos + 4) {
@@ -497,29 +545,21 @@ impl RawBinderClient {
                             txn_size,
                         );
                     }
-                    let data = self
-                        .mmap_slice(reply.data_buffer, reply.data_size)?
-                        .to_vec();
-                    let offs = self.mmap_slice(reply.data_offsets, reply.offsets_size)?;
-                    let raw_handles =
-                        extract_handles(&data, offs).map_err(BinderError::Protocol)?;
-                    self.acquire_handles_and_free(&raw_handles, reply.data_buffer);
-                    let handles = raw_handles.into_iter().map(ServiceHandle).collect();
-                    return Ok(ReadAction::Replied(ParcelReply { data, handles }));
+                    return Ok(RawReplyAction::Replied(reply));
                 }
                 _ => return Err(BinderError::Protocol("unhandled binder driver return code")),
             }
         }
-        Ok(ReadAction::Continue)
+        Ok(RawReplyAction::Continue)
     }
 
-    pub fn transact(
+    fn transact_raw(
         &self,
         handle: ServiceHandle,
         code: u32,
         flags: u32,
         parcel: &ParcelBuf,
-    ) -> Result<ParcelReply, BinderError> {
+    ) -> Result<BinderTransactionData, BinderError> {
         let data_size = u64::try_from(parcel.data().len())
             .map_err(|_| BinderError::Protocol("parcel data size overflow"))?;
         let offsets_size = u64::try_from(parcel.offsets().len().saturating_mul(8))
@@ -542,44 +582,58 @@ impl RawBinderClient {
             data_offsets,
         };
 
-        let mut wbuf = [0_u8; 4 + std::mem::size_of::<BinderTransactionData>()];
-        wbuf[0..4].copy_from_slice(&BC_TRANSACTION.to_le_bytes());
-        // SAFETY: `wbuf[4..]` has exact capacity `size_of::<BinderTransactionData>()`.
+        let mut wbuf = [0_u8; 12 + 4 + std::mem::size_of::<BinderTransactionData>()];
+        let mut wlen = 0_usize;
+        let pending = self.pending_free.swap(0, Ordering::AcqRel);
+        if pending != 0 {
+            wbuf[0..4].copy_from_slice(&BC_FREE_BUFFER.to_le_bytes());
+            wbuf[4..12].copy_from_slice(&pending.to_le_bytes());
+            wlen = 12;
+        }
+        wbuf[wlen..wlen + 4].copy_from_slice(&BC_TRANSACTION.to_le_bytes());
+        wlen += 4;
+        // SAFETY: `wbuf[wlen..]` has exact capacity `size_of::<BinderTransactionData>()`.
         unsafe {
             std::ptr::copy_nonoverlapping(
                 (&raw const txn).cast::<u8>(),
-                wbuf.as_mut_ptr().add(4),
+                wbuf.as_mut_ptr().add(wlen),
                 std::mem::size_of::<BinderTransactionData>(),
             );
         }
+        wlen += std::mem::size_of::<BinderTransactionData>();
 
-        let wbuf_len = u64::try_from(wbuf.len()).map_err(|_| BinderError::Protocol("wbuf len"))?;
-        let wbuf_addr =
-            u64::try_from(wbuf.as_ptr().addr()).map_err(|_| BinderError::Protocol("wbuf ptr"))?;
         let mut rbuf = [0_u8; 256];
         let rbuf_len = u64::try_from(rbuf.len()).map_err(|_| BinderError::Protocol("rbuf len"))?;
         let rbuf_addr = u64::try_from(rbuf.as_mut_ptr().addr())
             .map_err(|_| BinderError::Protocol("rbuf ptr"))?;
 
-        let mut send_tx = true;
+        let mut write_pos = 0_usize;
         loop {
+            let rem_w = wlen.saturating_sub(write_pos);
+            let write_size = u64::try_from(rem_w).map_err(|_| BinderError::Protocol("wbuf len"))?;
+            let write_buffer = if rem_w > 0 {
+                u64::try_from(wbuf[write_pos..].as_ptr().addr())
+                    .map_err(|_| BinderError::Protocol("wbuf ptr"))?
+            } else {
+                0
+            };
             let mut bwr = BinderWriteRead {
-                write_size: if send_tx { wbuf_len } else { 0 },
-                write_buffer: if send_tx { wbuf_addr } else { 0 },
+                write_size,
+                write_buffer,
                 read_size: rbuf_len,
                 read_buffer: rbuf_addr,
                 ..Default::default()
             };
             match sys_ioctl(self.fd, BINDER_WRITE_READ, (&raw mut bwr).addr()) {
                 Ok(_) => {
-                    if bwr.write_consumed > 0 {
-                        send_tx = false;
-                    }
+                    write_pos = write_pos
+                        .saturating_add(usize::try_from(bwr.write_consumed).unwrap_or(0))
+                        .min(wlen);
                 }
                 Err(EINTR) => {
-                    if bwr.write_consumed > 0 {
-                        send_tx = false;
-                    }
+                    write_pos = write_pos
+                        .saturating_add(usize::try_from(bwr.write_consumed).unwrap_or(0))
+                        .min(wlen);
                     continue;
                 }
                 Err(e) => {
@@ -591,10 +645,28 @@ impl RawBinderClient {
             let consumed = usize::try_from(bwr.read_consumed)
                 .map_err(|_| BinderError::Protocol("read_consumed overflow"))?
                 .min(rbuf.len());
-            if let ReadAction::Replied(reply) = self.parse_read_buffer(&rbuf[..consumed])? {
+            if let RawReplyAction::Replied(reply) = Self::parse_read_buffer(&rbuf[..consumed])? {
                 return Ok(reply);
             }
         }
+    }
+
+    pub fn transact(
+        &self,
+        handle: ServiceHandle,
+        code: u32,
+        flags: u32,
+        parcel: &ParcelBuf,
+    ) -> Result<ParcelReply, BinderError> {
+        let reply = self.transact_raw(handle, code, flags, parcel)?;
+        let data = self
+            .mmap_slice(reply.data_buffer, reply.data_size)?
+            .to_vec();
+        let offs = self.mmap_slice(reply.data_offsets, reply.offsets_size)?;
+        let raw_handles = extract_handles(&data, offs).map_err(BinderError::Protocol)?;
+        self.acquire_handles_and_free(&raw_handles, reply.data_buffer);
+        let handles = raw_handles.into_iter().map(ServiceHandle).collect();
+        Ok(ParcelReply { data, handles })
     }
 
     pub fn check_service(&self, name: &str) -> Result<ServiceHandle, BinderError> {
@@ -629,61 +701,82 @@ impl RawBinderClient {
 
     pub fn ping(&self, handle: ServiceHandle) -> Result<(), BinderError> {
         let empty = ParcelBuf::new();
-        let _ = self.transact(handle, PING_TX, 0, &empty)?;
+        let reply = self.transact_raw(handle, PING_TX, 0, &empty)?;
+        self.defer_or_free_buffer(reply.data_buffer);
         Ok(())
     }
 
     pub fn interface_descriptor(&self, handle: ServiceHandle) -> Result<String, BinderError> {
         let empty = ParcelBuf::new();
-        let reply = self.transact(handle, INTERFACE_TX, 0, &empty)?;
-        decode_string16(&reply.data).map_err(BinderError::Protocol)
+        let reply = self.transact_raw(handle, INTERFACE_TX, 0, &empty)?;
+        let res = self
+            .mmap_slice(reply.data_buffer, reply.data_size)
+            .and_then(|slice| decode_string16(slice).map_err(BinderError::Protocol));
+        self.defer_or_free_buffer(reply.data_buffer);
+        res
     }
 
-    pub fn shell_command(&self, handle: ServiceHandle, args: &[String]) -> Result<(), BinderError> {
-        let [pipe_r, pipe_w] = sys_pipe2(O_CLOEXEC | O_NONBLOCK)
-            .map_err(|e| BinderError::Unavailable(format!("pipe2 errno {e}")))?;
-
-        let build_res = (|| -> Result<ParcelBuf, &'static str> {
-            let mut p = ParcelBuf::new();
-            p.write_fd(self.devnull_fd)?;
-            p.write_fd(pipe_w)?;
-            p.write_fd(pipe_w)?;
-            let arg_count = i32::try_from(args.len()).map_err(|_| "too many shell command args")?;
-            p.write_i32(arg_count);
-            for arg in args {
-                p.write_string16(arg)?;
+    fn drain_diag_pipe(&self, out: &mut [u8]) -> usize {
+        let mut total = 0_usize;
+        while total < out.len() {
+            match sys_read(self.diag_pipe[0], &mut out[total..]) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => total += n,
             }
-            p.write_null_binder();
-            p.write_null_binder();
-            Ok(p)
-        })();
+        }
+        // Drain any remaining bytes beyond `out.len()` so subsequent calls start clean.
+        if total == out.len() {
+            let mut scratch = [0_u8; 256];
+            while matches!(sys_read(self.diag_pipe[0], &mut scratch), Ok(n) if n > 0) {}
+        }
+        total
+    }
 
-        let parcel = match build_res {
-            Ok(p) => p,
-            Err(msg) => {
-                sys_close(pipe_w);
-                sys_close(pipe_r);
-                return Err(BinderError::Protocol(msg));
-            }
+    pub fn shell_command_strs(
+        &self,
+        handle: ServiceHandle,
+        args: &[&str],
+    ) -> Result<(), BinderError> {
+        let mut stale = [0_u8; 128];
+        let _ = self.drain_diag_pipe(&mut stale);
+
+        let mut parcel = ParcelBuf::new();
+        parcel
+            .write_fd(self.devnull_fd)
+            .map_err(BinderError::Protocol)?;
+        parcel
+            .write_fd(self.diag_pipe[1])
+            .map_err(BinderError::Protocol)?;
+        parcel
+            .write_fd(self.diag_pipe[1])
+            .map_err(BinderError::Protocol)?;
+        let arg_count = i32::try_from(args.len())
+            .map_err(|_| BinderError::Protocol("too many shell command args"))?;
+        parcel.write_i32(arg_count);
+        for &arg in args {
+            parcel.write_string16(arg).map_err(BinderError::Protocol)?;
+        }
+        parcel.write_null_binder();
+        parcel.write_null_binder();
+
+        let reply = self.transact_raw(handle, SHELL_COMMAND_TX, TF_ACCEPT_FDS, &parcel)?;
+        let exc = {
+            let slice = self.mmap_slice(reply.data_buffer, reply.data_size)?;
+            let status_bytes = slice.get(0..4).ok_or(BinderError::Protocol(
+                "short SHELL_COMMAND_TRANSACTION reply",
+            ))?;
+            i32::from_le_bytes([
+                status_bytes[0],
+                status_bytes[1],
+                status_bytes[2],
+                status_bytes[3],
+            ])
         };
-
-        let tx_res = self.transact(handle, SHELL_COMMAND_TX, TF_ACCEPT_FDS, &parcel);
-        sys_close(pipe_w);
+        self.defer_or_free_buffer(reply.data_buffer);
 
         let mut diag_buf = [0_u8; 512];
-        let diag_len = sys_read(pipe_r, &mut diag_buf).unwrap_or(0);
-        sys_close(pipe_r);
+        let diag_len = self.drain_diag_pipe(&mut diag_buf);
 
-        let reply = tx_res?;
-        let status_bytes = reply.data.get(0..4).ok_or(BinderError::Protocol(
-            "short SHELL_COMMAND_TRANSACTION reply",
-        ))?;
-        let exc = i32::from_le_bytes([
-            status_bytes[0],
-            status_bytes[1],
-            status_bytes[2],
-            status_bytes[3],
-        ]);
         if exc != 0 {
             return Err(BinderError::RemoteException(exc));
         }
@@ -693,6 +786,15 @@ impl RawBinderClient {
 
 impl Drop for RawBinderClient {
     fn drop(&mut self) {
+        let pending = self.pending_free.swap(0, Ordering::AcqRel);
+        if pending != 0 {
+            let mut cmds = [0_u8; 12];
+            cmds[0..4].copy_from_slice(&BC_FREE_BUFFER.to_le_bytes());
+            cmds[4..12].copy_from_slice(&pending.to_le_bytes());
+            self.write_commands(&cmds);
+        }
+        sys_close(self.diag_pipe[0]);
+        sys_close(self.diag_pipe[1]);
         sys_munmap(self.map_addr, self.map_len);
         sys_close(self.devnull_fd);
         sys_close(self.fd);
@@ -720,7 +822,7 @@ impl Drop for CachedActivity {
 
 static GLOBAL_ACTIVITY: OnceLock<Mutex<Option<CachedActivity>>> = OnceLock::new();
 
-pub fn shell_activity_aarch64(args: &[String]) -> Result<(), BinderError> {
+pub fn shell_activity_aarch64(args: &[&str]) -> Result<(), BinderError> {
     let mutex = GLOBAL_ACTIVITY.get_or_init(|| Mutex::new(None));
     let mut guard = mutex
         .lock()
@@ -731,7 +833,7 @@ pub fn shell_activity_aarch64(args: &[String]) -> Result<(), BinderError> {
     }
 
     let first_try = match guard.as_ref() {
-        Some(cached) => cached.client.shell_command(cached.activity, args),
+        Some(cached) => cached.client.shell_command_strs(cached.activity, args),
         None => return Err(BinderError::Unavailable("binder cache empty".to_owned())),
     };
 
@@ -740,7 +842,7 @@ pub fn shell_activity_aarch64(args: &[String]) -> Result<(), BinderError> {
         Err(BinderError::Unavailable(_)) => {
             *guard = None;
             let fresh = CachedActivity::open()?;
-            let retry = fresh.client.shell_command(fresh.activity, args);
+            let retry = fresh.client.shell_command_strs(fresh.activity, args);
             if retry.is_ok() {
                 *guard = Some(fresh);
             }

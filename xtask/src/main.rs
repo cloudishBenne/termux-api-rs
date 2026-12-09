@@ -93,6 +93,23 @@ fn contains_private_key_material(bytes: &[u8]) -> bool {
     })
 }
 
+fn is_markdown_link_guarded_file(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    matches!(
+        Path::new(&lower)
+            .extension()
+            .and_then(|value| value.to_str()),
+        Some("toml" | "rs" | "svg")
+    )
+}
+
+fn contains_markdown_link_artifact(bytes: &[u8]) -> bool {
+    let marker = ["]", "(http"].concat();
+    bytes
+        .windows(marker.len())
+        .any(|window| window == marker.as_bytes())
+}
+
 fn check_public_repository_boundary(root: &Path) -> Result<(), String> {
     let mut violations = Vec::new();
     for path in tracked_files(root)? {
@@ -105,6 +122,11 @@ fn check_public_repository_boundary(root: &Path) -> Result<(), String> {
         if contains_private_key_material(&bytes) {
             violations.push(format!(
                 "private-key material marker in tracked file: {path}"
+            ));
+        }
+        if is_markdown_link_guarded_file(&path) && contains_markdown_link_artifact(&bytes) {
+            violations.push(format!(
+                "corrupted Markdown-link artifact in tracked file: {path}"
             ));
         }
     }
@@ -237,8 +259,8 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::{
-        DeployDest, DeployTarget, contains_private_key_material, forbidden_tracked_path,
-        parse_deploy_args,
+        DeployDest, DeployTarget, contains_markdown_link_artifact, contains_private_key_material,
+        forbidden_tracked_path, is_markdown_link_guarded_file, parse_deploy_args,
     };
 
     #[test]
@@ -266,5 +288,18 @@ mod tests {
             .ok(),
             Some((DeployDest::Ssh("phone".to_owned()), DeployTarget::Android))
         );
+    }
+
+    #[test]
+    fn markdown_link_guard_blocks_corrupted_code_and_config_files() {
+        let corrupted = ["[repo]", "(https://example.invalid)"].concat();
+        assert!(is_markdown_link_guarded_file("Cargo.toml"));
+        assert!(is_markdown_link_guarded_file(
+            "crates/termux-ipc/src/lib.rs"
+        ));
+        assert!(is_markdown_link_guarded_file("assets/logo.svg"));
+        assert!(!is_markdown_link_guarded_file("README.md"));
+        assert!(contains_markdown_link_artifact(corrupted.as_bytes()));
+        assert!(!contains_markdown_link_artifact(b"https://example.invalid"));
     }
 }

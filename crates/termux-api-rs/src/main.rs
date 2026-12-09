@@ -1,7 +1,7 @@
 use std::env;
 use std::io::{self, Read, Write};
 use std::path::Path;
-use std::process::{Command, ExitCode};
+use std::process::{Command, ExitCode, Stdio};
 
 use termux_ipc::{ApiRequest, DEFAULT_TIMEOUT, invoke_api, start_service, start_view};
 
@@ -15,6 +15,34 @@ const APPLETS: &[&str] = &[
     "termux-open-url",
 ];
 
+#[derive(Debug, PartialEq, Eq)]
+enum GetoptsResult<'a> {
+    Help,
+    Positional(&'a [String]),
+}
+
+/// Mirrors POSIX `while getopts :h option` used by upstream Termux shell scripts.
+fn parse_getopts_h<'a>(applet: &str, args: &'a [String]) -> Result<GetoptsResult<'a>, String> {
+    let mut idx = 0;
+    while idx < args.len() {
+        let arg = &args[idx];
+        if arg == "--" {
+            return Ok(GetoptsResult::Positional(&args[idx + 1..]));
+        }
+        if !arg.starts_with('-') || arg == "-" {
+            return Ok(GetoptsResult::Positional(&args[idx..]));
+        }
+        if let Some(ch) = arg[1..].chars().next() {
+            if ch == 'h' {
+                return Ok(GetoptsResult::Help);
+            }
+            return Err(format!("{applet}: illegal option -{ch}"));
+        }
+        idx += 1;
+    }
+    Ok(GetoptsResult::Positional(&args[idx..]))
+}
+
 #[must_use]
 fn resolve_applet<'a>(argv0: &'a str, first_arg: Option<&'a str>) -> Option<(&'a str, bool)> {
     let base = Path::new(argv0)
@@ -24,36 +52,60 @@ fn resolve_applet<'a>(argv0: &'a str, first_arg: Option<&'a str>) -> Option<(&'a
     if APPLETS.contains(&base) {
         return Some((base, false));
     }
-    if let Some(sub) = first_arg {
-        if APPLETS.contains(&sub) {
-            return Some((sub, true));
-        }
+    if let Some(sub) = first_arg
+        && APPLETS.contains(&sub)
+    {
+        return Some((sub, true));
     }
     None
 }
 
-fn fallback_stock(applet: &str, args: &[String]) -> Result<(), String> {
+fn fallback_stock(applet: &str, args: &[String], stdin_bytes: Option<&[u8]>) -> Result<(), String> {
     let stock = format!("{TERMUX_USR_BIN}/{applet}");
-    let status = Command::new(&stock)
-        .args(args)
-        .status()
-        .map_err(|err| format!("fallback {stock} failed to start: {err}"))?;
-    if status.success() {
-        Ok(())
+    if let Some(bytes) = stdin_bytes {
+        let mut child = Command::new(&stock)
+            .args(args)
+            .stdin(Stdio::piped())
+            .spawn()
+            .map_err(|err| format!("fallback {stock} failed to start: {err}"))?;
+        if let Some(mut child_stdin) = child.stdin.take() {
+            child_stdin
+                .write_all(bytes)
+                .map_err(|err| format!("fallback {stock} stdin write failed: {err}"))?;
+        }
+        let status = child
+            .wait()
+            .map_err(|err| format!("fallback {stock} wait failed: {err}"))?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!("fallback {stock} exited with {status}"))
+        }
     } else {
-        Err(format!("fallback {stock} exited with {status}"))
+        let status = Command::new(&stock)
+            .args(args)
+            .status()
+            .map_err(|err| format!("fallback {stock} failed to start: {err}"))?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!("fallback {stock} exited with {status}"))
+        }
     }
 }
 
 fn run_clipboard_get(args: &[String]) -> Result<(), String> {
-    if args.iter().any(|a| a == "-h" || a == "--help") {
-        println!("Usage: termux-clipboard-get\nGet the system clipboard text.");
-        return Ok(());
-    }
-    if !args.is_empty() {
+    let positional = match parse_getopts_h("termux-clipboard-get", args)? {
+        GetoptsResult::Help => {
+            println!("Usage: termux-clipboard-get\nGet the system clipboard text.");
+            return Ok(());
+        }
+        GetoptsResult::Positional(pos) => pos,
+    };
+    if !positional.is_empty() {
         return Err("termux-clipboard-get: too many arguments".to_owned());
     }
-    let req = ApiRequest::new("Clipboard");
+    let req = ApiRequest::new("Clipboard").wait_for_cmd_exit(false);
     match invoke_api(&req) {
         Ok(bytes) => {
             io::stdout()
@@ -61,58 +113,73 @@ fn run_clipboard_get(args: &[String]) -> Result<(), String> {
                 .map_err(|err| format!("stdout write failed: {err}"))?;
             Ok(())
         }
-        Err(_) => fallback_stock("termux-clipboard-get", args),
+        Err(_) => fallback_stock("termux-clipboard-get", args, None),
     }
 }
 
 fn run_clipboard_set(args: &[String]) -> Result<(), String> {
-    if args.first().map(String::as_str) == Some("-h")
-        || args.first().map(String::as_str) == Some("--help")
-    {
-        println!(
-            "Usage: termux-clipboard-set [text]\nSet the system clipboard text from arguments or stdin."
-        );
-        return Ok(());
-    }
-    let payload = if args.is_empty() {
+    let positional = match parse_getopts_h("termux-clipboard-set", args)? {
+        GetoptsResult::Help => {
+            println!(
+                "Usage: termux-clipboard-set [text]\nSet the system clipboard text. The text to set is either supplied as arguments or read from stdin if no arguments are given."
+            );
+            return Ok(());
+        }
+        GetoptsResult::Positional(pos) => pos,
+    };
+
+    let (payload, from_stdin) = if positional.is_empty() {
         let mut buf = Vec::new();
         io::stdin()
             .read_to_end(&mut buf)
             .map_err(|err| format!("stdin read failed: {err}"))?;
-        buf
+        (buf, true)
     } else {
-        args.join(" ").into_bytes()
+        (positional.join(" ").into_bytes(), false)
     };
 
     let req = ApiRequest::new("Clipboard")
         .extra_str("api_version", "2")
         .extra_bool("set", true)
-        .stdin_payload(payload);
+        .stdin_payload(payload.clone())
+        .wait_for_cmd_exit(false);
     match invoke_api(&req) {
         Ok(_) => Ok(()),
-        Err(_) => fallback_stock("termux-clipboard-set", args),
+        Err(_) => fallback_stock(
+            "termux-clipboard-set",
+            args,
+            from_stdin.then_some(payload.as_slice()),
+        ),
     }
 }
 
 fn run_wake(applet: &str, action: &str, args: &[String]) -> Result<(), String> {
     if !args.is_empty() {
-        return Err(format!("usage: {applet}"));
+        let desc = if applet == "termux-wake-lock" {
+            "Acquire the Termux wake lock to prevent the CPU from sleeping."
+        } else {
+            "Release the Termux wake lock to allow the CPU to sleep."
+        };
+        return Err(format!("usage: {applet}\n{desc}"));
     }
     match start_service(action, DEFAULT_TIMEOUT) {
         Ok(()) => Ok(()),
-        Err(_) => fallback_stock(applet, args),
+        Err(_) => fallback_stock(applet, args, None),
     }
 }
 
 fn run_open_url(args: &[String]) -> Result<(), String> {
     if args.len() != 1 && args.len() != 2 {
-        return Err("usage: termux-open-url <url> [app_package_or_component]".to_owned());
+        return Err(
+            "usage: termux-open-url <url> [app_package_or_component]\nOpen an URL for viewing."
+                .to_owned(),
+        );
     }
     let url = &args[0];
     let component = args.get(1).map(String::as_str);
     match start_view(url, component, DEFAULT_TIMEOUT) {
         Ok(()) => Ok(()),
-        Err(_) => fallback_stock("termux-open-url", args),
+        Err(_) => fallback_stock("termux-open-url", args, None),
     }
 }
 
@@ -180,7 +247,7 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::resolve_applet;
+    use super::{GetoptsResult, parse_getopts_h, resolve_applet};
 
     #[test]
     fn resolves_multicall_symlink_and_subcommand_forms() {
@@ -193,5 +260,25 @@ mod tests {
             Some(("termux-wake-lock", true))
         );
         assert_eq!(resolve_applet("termux-api-rs", Some("--list")), None);
+    }
+
+    #[test]
+    fn getopts_h_matches_upstream_termux_scripts() {
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<String>>();
+
+        assert_eq!(
+            parse_getopts_h("termux-clipboard-get", &s(&["-h"])).ok(),
+            Some(GetoptsResult::Help)
+        );
+        assert_eq!(
+            parse_getopts_h("termux-clipboard-set", &s(&["--", "-h"])).ok(),
+            Some(GetoptsResult::Positional(&s(&["-h"])))
+        );
+        assert_eq!(
+            parse_getopts_h("termux-clipboard-set", &s(&["hello", "-x"])).ok(),
+            Some(GetoptsResult::Positional(&s(&["hello", "-x"])))
+        );
+        assert!(parse_getopts_h("termux-clipboard-get", &s(&["-x"])).is_err());
+        assert!(parse_getopts_h("termux-clipboard-get", &s(&["--help"])).is_err());
     }
 }

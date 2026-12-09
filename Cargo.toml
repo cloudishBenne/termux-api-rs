@@ -10,7 +10,7 @@ resolver = "2"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-repository = "https://[github.com/cloudishBenne/termux-api-rs](https://github.com/cloudishBenne/termux-api-rs)"
+repository = "https://github.com/cloudishBenne/termux-api-rs"
 rust-version = "1.85"
 
 [workspace.dependencies]
@@ -22,3 +22,10 @@ unsafe_code = "forbid"
 [workspace.lints.clippy]
 all = "warn"
 pedantic = "warn"
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

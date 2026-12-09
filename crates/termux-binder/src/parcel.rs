@@ -15,11 +15,15 @@ pub const TF_ACCEPT_FDS: u32 = 0x0010;
 
 const FLAT_OBJECT_SIZE: usize = 24;
 const MAX_INLINE_OFFSETS: usize = 8;
+const INLINE_DATA_CAP: usize = 512;
 
-/// Compact Android Binder parcel buffer with inline kernel object offset tracking.
+/// Compact Android Binder parcel buffer with 512-byte inline stack storage
+/// (zero heap allocations on the common IPC hot path) and inline object offset tracking.
 #[derive(Debug, Clone)]
 pub struct ParcelBuf {
-    data: Vec<u8>,
+    inline: [u8; INLINE_DATA_CAP],
+    inline_len: usize,
+    heap: Option<Vec<u8>>,
     offsets: [u64; MAX_INLINE_OFFSETS],
     offsets_len: usize,
 }
@@ -32,9 +36,11 @@ impl Default for ParcelBuf {
 
 impl ParcelBuf {
     #[must_use]
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
-            data: Vec::with_capacity(384),
+            inline: [0_u8; INLINE_DATA_CAP],
+            inline_len: 0,
+            heap: None,
             offsets: [0_u64; MAX_INLINE_OFFSETS],
             offsets_len: 0,
         }
@@ -42,7 +48,10 @@ impl ParcelBuf {
 
     #[must_use]
     pub fn data(&self) -> &[u8] {
-        &self.data
+        match &self.heap {
+            Some(vec) => vec.as_slice(),
+            None => &self.inline[..self.inline_len],
+        }
     }
 
     #[must_use]
@@ -50,29 +59,105 @@ impl ParcelBuf {
         &self.offsets[..self.offsets_len]
     }
 
+    fn len(&self) -> usize {
+        match &self.heap {
+            Some(vec) => vec.len(),
+            None => self.inline_len,
+        }
+    }
+
+    fn spill_to_heap(&mut self, additional: usize) -> &mut Vec<u8> {
+        if self.heap.is_none() {
+            let mut vec = Vec::with_capacity(self.inline_len.saturating_add(additional).max(1024));
+            vec.extend_from_slice(&self.inline[..self.inline_len]);
+            self.heap = Some(vec);
+        }
+        self.heap.as_mut().expect("heap initialized")
+    }
+
+    fn push_bytes(&mut self, bytes: &[u8]) {
+        if let Some(vec) = &mut self.heap {
+            vec.extend_from_slice(bytes);
+            return;
+        }
+        let end = self.inline_len.saturating_add(bytes.len());
+        if end <= INLINE_DATA_CAP {
+            self.inline[self.inline_len..end].copy_from_slice(bytes);
+            self.inline_len = end;
+        } else {
+            self.spill_to_heap(bytes.len()).extend_from_slice(bytes);
+        }
+    }
+
+    fn push_byte(&mut self, byte: u8) {
+        if let Some(vec) = &mut self.heap {
+            vec.push(byte);
+            return;
+        }
+        if self.inline_len < INLINE_DATA_CAP {
+            self.inline[self.inline_len] = byte;
+            self.inline_len += 1;
+        } else {
+            self.spill_to_heap(1).push(byte);
+        }
+    }
+
     pub fn write_u32(&mut self, value: u32) {
-        self.data.extend_from_slice(&value.to_le_bytes());
+        self.push_bytes(&value.to_le_bytes());
     }
 
     pub fn write_i32(&mut self, value: i32) {
-        self.data.extend_from_slice(&value.to_le_bytes());
+        self.push_bytes(&value.to_le_bytes());
     }
 
     /// Encodes a NUL-terminated `UTF-16LE` `String16` padded to a 4-byte boundary.
     ///
+    /// Uses a single-pass fast path for ASCII strings (nearly all Android intents/flags).
+    ///
     /// # Errors
     /// Returns an error if the UTF-16 unit count overflows `i32::MAX`.
     pub fn write_string16(&mut self, value: &str) -> Result<(), &'static str> {
+        if value.is_ascii() {
+            let len_i32 = i32::try_from(value.len()).map_err(|_| "UTF-16 string too long")?;
+            self.write_i32(len_i32);
+            let needed = (value.len() + 1) * 2 + 3;
+            if self.heap.is_none() && self.inline_len.saturating_add(needed) <= INLINE_DATA_CAP {
+                for &b in value.as_bytes() {
+                    self.inline[self.inline_len] = b;
+                    self.inline[self.inline_len + 1] = 0;
+                    self.inline_len += 2;
+                }
+                self.inline[self.inline_len] = 0;
+                self.inline[self.inline_len + 1] = 0;
+                self.inline_len += 2;
+                while (self.inline_len & 3) != 0 {
+                    self.inline[self.inline_len] = 0;
+                    self.inline_len += 1;
+                }
+                return Ok(());
+            }
+            let vec = self.spill_to_heap(needed);
+            vec.reserve(needed);
+            for &b in value.as_bytes() {
+                vec.push(b);
+                vec.push(0);
+            }
+            vec.extend_from_slice(&[0, 0]);
+            while (vec.len() & 3) != 0 {
+                vec.push(0);
+            }
+            return Ok(());
+        }
+
         let unit_count = value.encode_utf16().count();
         let len_i32 = i32::try_from(unit_count).map_err(|_| "UTF-16 string too long")?;
         self.write_i32(len_i32);
-        self.data.reserve((unit_count + 1) * 2 + 3);
         for unit in value.encode_utf16() {
-            self.data.extend_from_slice(&unit.to_le_bytes());
+            self.push_bytes(&unit.to_le_bytes());
         }
-        self.data.extend_from_slice(&0_u16.to_le_bytes());
-        while (self.data.len() & 3) != 0 {
-            self.data.push(0);
+        self.push_bytes(&[0, 0]);
+        while (self.len() & 3) != 0 {
+            self.push_byte(0);
         }
         Ok(())
     }
@@ -97,14 +182,13 @@ impl ParcelBuf {
         if self.offsets_len >= self.offsets.len() {
             return Err("parcel object offset capacity exceeded");
         }
-        let off = u64::try_from(self.data.len()).map_err(|_| "parcel data size overflow")?;
+        let off = u64::try_from(self.len()).map_err(|_| "parcel data size overflow")?;
         self.offsets[self.offsets_len] = off;
         self.offsets_len += 1;
         self.write_u32(BINDER_TYPE_FD);
         self.write_u32(0x7F | FLAT_BINDER_FLAG_ACCEPTS_FDS);
-        self.data
-            .extend_from_slice(&u64::from(fd_u32).to_le_bytes());
-        self.data.extend_from_slice(&0_u64.to_le_bytes());
+        self.push_bytes(&u64::from(fd_u32).to_le_bytes());
+        self.push_bytes(&0_u64.to_le_bytes());
         Ok(())
     }
 
@@ -112,8 +196,8 @@ impl ParcelBuf {
     pub fn write_null_binder(&mut self) {
         self.write_u32(BINDER_TYPE_BINDER);
         self.write_u32(0);
-        self.data.extend_from_slice(&0_u64.to_le_bytes());
-        self.data.extend_from_slice(&0_u64.to_le_bytes());
+        self.push_bytes(&0_u64.to_le_bytes());
+        self.push_bytes(&0_u64.to_le_bytes());
         self.write_i32(0);
     }
 }
@@ -213,17 +297,29 @@ mod tests {
         assert_eq!(&d[8..12], &SYS_PARCEL_HEADER.to_le_bytes());
         assert_eq!(&d[12..16], &26_i32.to_le_bytes());
         assert_eq!(d.len() & 3, 0);
+        assert!(p.heap.is_none());
     }
 
     #[test]
-    fn string16_roundtrips_cleanly() {
+    fn string16_roundtrips_cleanly_including_utf8_and_heap_spill() {
         let mut p = ParcelBuf::new();
         p.write_string16("android.os.IPowerManager")
-            .expect("write_string16");
+            .expect("write_string16 ascii");
         assert_eq!(
             decode_string16(p.data()).as_deref(),
             Ok("android.os.IPowerManager")
         );
+
+        let mut u = ParcelBuf::new();
+        u.write_string16("hello 🔥 мир")
+            .expect("write_string16 utf8");
+        assert_eq!(decode_string16(u.data()).as_deref(), Ok("hello 🔥 мир"));
+
+        let long = "a".repeat(400);
+        let mut big = ParcelBuf::new();
+        big.write_string16(&long).expect("write_string16 spill");
+        assert!(big.heap.is_some());
+        assert_eq!(decode_string16(big.data()).as_deref(), Ok(long.as_str()));
     }
 
     #[test]

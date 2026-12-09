@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Zero-NDK static `aarch64-unknown-linux-musl` Android build pipeline in `xtask` via `rust-lld` (`0 PT_INTERP`, `16 KiB` ELF page alignment, fail-closed static header check), bypassing `/system/bin/linker64` and Termux `LD_PRELOAD` to cut cold CLI `termux-wake-unlock` to **1.50 ms** median (**236.8x** vs. stock) and `termux-clipboard-get` to **7.94 ms**.
+- 1-`ioctl` deferred `BC_FREE_BUFFER` piggybacking, 512-byte inline stack `ParcelBuf` with ASCII single-pass `String16` encoding, reusable non-blocking diagnostic pipe, zero-alloc `shell_activity_strs`, and read-applet `socket_input` skip.
+
 - `crates/termux-binder`: Zero-dependency pure-Rust Android `/dev/binder` client and Linux `aarch64` `svc #0` syscall layer (`0` external crates in `Cargo.lock`, `0` `libc` crate, `0` `libbinder_ndk.so`), achieving 12-29 us native Android system-service `PING_TRANSACTION` RTT, sub-millisecond warm `shell_activity` execution, and fail-closed non-blocking pipe error classification.
 - 3-tier fail-closed IPC transport in `termux-ipc` (`/dev/binder` + `ppoll(2)` abstract sockets -> `/system/bin/cmd` -> stock Termux scripts, with `TERMUX_API_RS_DISABLE_BINDER=1` override and zero-clone scoped concurrent `stdin` socket feeding).
 - Standalone `binder_microbench` example benchmarking `activity`, `power`, `clipboard`, `audio`, `display`, and `SurfaceFlinger` directly over `/dev/binder`.

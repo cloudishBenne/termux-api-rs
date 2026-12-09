@@ -223,7 +223,10 @@ pub fn build_view_args(url: &str, component: Option<&str>, user_id: &str) -> Vec
     args
 }
 
-#[cfg(target_os = "android")]
+#[cfg(any(
+    target_os = "android",
+    all(target_os = "linux", target_arch = "aarch64")
+))]
 mod android {
     use super::{
         ANDROID_CMD_BIN, ApiRequest, IpcError, build_broadcast_args, build_service_args,
@@ -233,8 +236,11 @@ mod android {
     use std::fmt::Write as _;
     use std::io::{self, ErrorKind, Read, Write};
     use std::net::Shutdown;
+    #[cfg(target_os = "android")]
     use std::os::android::net::SocketAddrExt;
     use std::os::fd::AsFd;
+    #[cfg(not(target_os = "android"))]
+    use std::os::linux::net::SocketAddrExt;
     use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
     use std::process::{Child, Command, ExitStatus, Stdio};
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -536,28 +542,32 @@ mod android {
         let t0 = Instant::now();
         let deadline = t0 + req.timeout;
 
-        let (in_name, out_name) = match (
-            random_socket_name("tapi_in_"),
-            random_socket_name("tapi_out_"),
-        ) {
-            (Ok(i), Ok(o)) => (i, o),
-            (Err(e), _) | (_, Err(e)) => return BinderAttempt::Done(Err(e)),
+        let out_name = match random_socket_name("tapi_out_") {
+            Ok(o) => o,
+            Err(e) => return BinderAttempt::Done(Err(e)),
         };
-        let ((in_addr, in_listener), (_, out_listener)) =
-            match (bind_abstract(&in_name), bind_abstract(&out_name)) {
-                (Ok(i), Ok(o)) => (i, o),
-                (Err(e), _) | (_, Err(e)) => return BinderAttempt::Done(Err(e)),
-            };
-        let sockets = SocketPair {
-            in_addr,
-            in_listener,
-            out_listener,
+        let (_, out_listener) = match bind_abstract(&out_name) {
+            Ok(o) => o,
+            Err(e) => return BinderAttempt::Done(Err(e)),
         };
-        let t_bind = t0.elapsed().as_micros();
-        let full_args = build_broadcast_args(req, &in_name, &out_name);
 
-        let outcome = if let Some(payload) = req.stdin_payload.as_deref() {
-            match run_binder_with_input(
+        let (t_bind, outcome) = if let Some(payload) = req.stdin_payload.as_deref() {
+            let in_name = match random_socket_name("tapi_in_") {
+                Ok(i) => i,
+                Err(e) => return BinderAttempt::Done(Err(e)),
+            };
+            let (in_addr, in_listener) = match bind_abstract(&in_name) {
+                Ok(i) => i,
+                Err(e) => return BinderAttempt::Done(Err(e)),
+            };
+            let t_bind = t0.elapsed().as_micros();
+            let sockets = SocketPair {
+                in_addr,
+                in_listener,
+                out_listener,
+            };
+            let full_args = build_broadcast_args(req, &in_name, &out_name);
+            let outcome = match run_binder_with_input(
                 &full_args[1..],
                 &sockets,
                 payload,
@@ -568,28 +578,47 @@ mod android {
                 BinderAttempt::Done(Ok(res)) => res,
                 BinderAttempt::Done(Err(err)) => return BinderAttempt::Done(Err(err)),
                 BinderAttempt::FallbackToCmd => return BinderAttempt::FallbackToCmd,
-            }
+            };
+            drop(sockets);
+            (t_bind, outcome)
         } else {
-            if let Err(err) = termux_binder::shell_activity(&full_args[1..]) {
+            let t_bind = t0.elapsed().as_micros();
+            let mut shell_args: Vec<&str> = Vec::with_capacity(11 + req.extras.len());
+            shell_args.extend_from_slice(&[
+                "broadcast",
+                "--user",
+                &req.user_id,
+                "-n",
+                super::TERMUX_API_RECEIVER,
+                "--es",
+                "api_method",
+                &req.method,
+                "--es",
+                "socket_output",
+                &out_name,
+            ]);
+            for extra in &req.extras {
+                shell_args.push(extra.as_str());
+            }
+            if let Err(err) = termux_binder::shell_activity_strs(&shell_args) {
                 return classify_binder_err(err);
             }
             let tx_us = t0.elapsed().as_micros();
-            let out_read = match accept_and_read_out(
-                &sockets.out_listener,
-                req.max_output_bytes,
-                t0,
-                deadline,
-            ) {
-                Ok(r) => r,
-                Err(err) => return BinderAttempt::Done(Err(err)),
-            };
-            BinderRunOutcome {
-                tx_us,
-                out_read,
-                in_times: None,
-            }
+            let out_read =
+                match accept_and_read_out(&out_listener, req.max_output_bytes, t0, deadline) {
+                    Ok(r) => r,
+                    Err(err) => return BinderAttempt::Done(Err(err)),
+                };
+            drop(out_listener);
+            (
+                t_bind,
+                BinderRunOutcome {
+                    tx_us,
+                    out_read,
+                    in_times: None,
+                },
+            )
         };
-        drop(sockets);
 
         if profile {
             emit_invoke_profile(
@@ -1018,13 +1047,13 @@ mod android {
         }
     }
 
-    fn try_binder_activity_cmd(args: &[String]) -> BinderAttempt<()> {
+    fn try_binder_activity_strs(shell_args: &[&str]) -> BinderAttempt<()> {
         let profile = profiling_enabled();
         let t0 = Instant::now();
-        match termux_binder::shell_activity(&args[1..]) {
+        match termux_binder::shell_activity_strs(shell_args) {
             Ok(()) => {
                 if profile {
-                    let sub = args.get(1).map_or("activity", String::as_str);
+                    let sub = shell_args.first().copied().unwrap_or("activity");
                     let dt = t0.elapsed().as_micros();
                     eprintln!("[profile] transport=binder cmd={sub} total={dt}us");
                 }
@@ -1044,18 +1073,28 @@ mod android {
 
     pub fn start_service(action: &str, timeout: Duration) -> Result<(), IpcError> {
         let uid = resolve_user_id();
-        let args = build_service_args(action, &uid);
 
         if binder_enabled() {
-            match try_binder_activity_cmd(&args) {
+            let shell_args = [
+                "start-service",
+                "--user",
+                uid.as_str(),
+                "-a",
+                action,
+                super::TERMUX_SERVICE,
+            ];
+            match try_binder_activity_strs(&shell_args) {
                 BinderAttempt::Done(Ok(())) => return Ok(()),
                 BinderAttempt::Done(Err(IpcError::CommandFailed(_))) => {
-                    let fg_args = build_service_args_with_subcommand(
+                    let fg_shell_args = [
                         "start-foreground-service",
+                        "--user",
+                        uid.as_str(),
+                        "-a",
                         action,
-                        &uid,
-                    );
-                    if let BinderAttempt::Done(res) = try_binder_activity_cmd(&fg_args) {
+                        super::TERMUX_SERVICE,
+                    ];
+                    if let BinderAttempt::Done(res) = try_binder_activity_strs(&fg_shell_args) {
                         return res;
                     }
                 }
@@ -1064,6 +1103,7 @@ mod android {
             }
         }
 
+        let args = build_service_args(action, &uid);
         match run_cmd_only(&args, timeout) {
             Ok(()) => Ok(()),
             Err(IpcError::CommandFailed(_)) => {
@@ -1080,12 +1120,29 @@ mod android {
         component: Option<&str>,
         timeout: Duration,
     ) -> Result<(), IpcError> {
-        let args = build_view_args(url, component, &resolve_user_id());
-        if binder_enabled()
-            && let BinderAttempt::Done(res) = try_binder_activity_cmd(&args)
-        {
-            return res;
+        let uid = resolve_user_id();
+        if binder_enabled() {
+            let mut shell_args = [
+                "start",
+                "--user",
+                uid.as_str(),
+                "-a",
+                "android.intent.action.VIEW",
+                "-d",
+                url,
+                "",
+            ];
+            let slice = if let Some(comp) = component {
+                shell_args[7] = comp;
+                &shell_args[..]
+            } else {
+                &shell_args[..7]
+            };
+            if let BinderAttempt::Done(res) = try_binder_activity_strs(slice) {
+                return res;
+            }
         }
+        let args = build_view_args(url, component, &uid);
         run_cmd_only(&args, timeout)
     }
 }
@@ -1096,11 +1153,17 @@ mod android {
 /// # Errors
 /// Returns an [`IpcError`] on non-Android platforms, transport failure, timeout, or oversize output.
 pub fn invoke_api(req: &ApiRequest) -> Result<Vec<u8>, IpcError> {
-    #[cfg(target_os = "android")]
+    #[cfg(any(
+        target_os = "android",
+        all(target_os = "linux", target_arch = "aarch64")
+    ))]
     {
         android::invoke_api(req)
     }
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(any(
+        target_os = "android",
+        all(target_os = "linux", target_arch = "aarch64")
+    )))]
     {
         let _ = req;
         Err(IpcError::Unavailable(
@@ -1114,11 +1177,17 @@ pub fn invoke_api(req: &ApiRequest) -> Result<Vec<u8>, IpcError> {
 /// # Errors
 /// Returns an [`IpcError`] on non-Android platforms, transport failure, or non-zero exit status.
 pub fn start_service(action: &str, timeout: Duration) -> Result<(), IpcError> {
-    #[cfg(target_os = "android")]
+    #[cfg(any(
+        target_os = "android",
+        all(target_os = "linux", target_arch = "aarch64")
+    ))]
     {
         android::start_service(action, timeout)
     }
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(any(
+        target_os = "android",
+        all(target_os = "linux", target_arch = "aarch64")
+    )))]
     {
         let _ = (action, timeout);
         Err(IpcError::Unavailable(
@@ -1132,11 +1201,17 @@ pub fn start_service(action: &str, timeout: Duration) -> Result<(), IpcError> {
 /// # Errors
 /// Returns an [`IpcError`] on non-Android platforms, transport failure, or non-zero exit status.
 pub fn start_view(url: &str, component: Option<&str>, timeout: Duration) -> Result<(), IpcError> {
-    #[cfg(target_os = "android")]
+    #[cfg(any(
+        target_os = "android",
+        all(target_os = "linux", target_arch = "aarch64")
+    ))]
     {
         android::start_view(url, component, timeout)
     }
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(any(
+        target_os = "android",
+        all(target_os = "linux", target_arch = "aarch64")
+    )))]
     {
         let _ = (url, component, timeout);
         Err(IpcError::Unavailable(

@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Read-only `termux-api-rs doctor [--status | --json]` probing `/dev/binder`, `IActivityManager`, `IClipboard`, and `IPowerManager` (~1.7 ms Binder traffic; **7.61 ms** cold CLI median) with `ro.build.fingerprint` `build.stamp` tracking to flag Android/One UI update drift at shell startup.
+- Zero-fork Bash 5 loadable builtin crate (`crates/termux-bash-builtin`, `libtermux_api_bash.so`, 16 KiB aligned `cdylib`) plus `xtask android-bash-builtin` / `deploy-bash` and fork-safe `SYS_GETPID` (`owner_pid`) session recovery against Android `/dev/binder` `VM_DONTCOPY` — cutting on-device Bash 5.3 latency to **116 us** `clipboard-get` (**2,826x** vs. stock), **734 us** `clipboard-set` (**464x**), and **423 us** `wake-lock` + `wake-unlock` pair (**1,672x**).
+- Direct `IClipboard` (`getPrimaryClip` / `setPrimaryClip`, 1,016 KiB Binder arena, proactive `512 KiB` fallback ceiling) and `IPowerManager` (`acquireWakeLock` / `releaseWakeLock`) AIDL IPC in `termux-binder` and `termux-ipc`.
+
 - Zero-NDK static `aarch64-unknown-linux-musl` Android build pipeline in `xtask` via `rust-lld` (`0 PT_INTERP`, `16 KiB` ELF page alignment, fail-closed static header check), bypassing `/system/bin/linker64` and Termux `LD_PRELOAD` to cut cold CLI `termux-wake-unlock` to **1.50 ms** median (**236.8x** vs. stock) and `termux-clipboard-get` to **7.94 ms**.
 - 1-`ioctl` deferred `BC_FREE_BUFFER` piggybacking, 512-byte inline stack `ParcelBuf` with ASCII single-pass `String16` encoding, reusable non-blocking diagnostic pipe, zero-alloc `shell_activity_strs`, and read-applet `socket_input` skip.
 

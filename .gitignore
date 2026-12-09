@@ -1,0 +1,6 @@
+/target
+Cargo.lock.bak
+*.local.toml
+.env
+.env.*
+!.env.example

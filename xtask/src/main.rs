@@ -213,7 +213,7 @@ fn parse_deploy_args(args: &[String]) -> Result<(DeployDest, DeployTarget), Stri
 
 fn usage() {
     eprintln!(
-        "usage:\n  cargo xtask check\n  cargo xtask android-clippy\n  cargo xtask android-build\n  cargo xtask deploy --local [--target native|x86-64-v2]\n  cargo xtask deploy --ssh <host> --target <native|x86-64-v2|android>\n  cargo xtask deps-check [--strict]"
+        "usage:\n  cargo xtask check\n  cargo xtask android-clippy\n  cargo xtask android-build\n  cargo xtask android-bash-builtin\n  cargo xtask deploy-bash --ssh <host>\n  cargo xtask deploy --local [--target native|x86-64-v2]\n  cargo xtask deploy --ssh <host> --target <native|x86-64-v2|android>\n  cargo xtask deps-check [--strict]"
     );
 }
 
@@ -225,6 +225,21 @@ fn main() -> ExitCode {
             .and_then(|root| tooling::android_clippy(&root, ANDROID_CLIPPY_PACKAGES)),
         Some("android-build") if args.next().is_none() => repository_root()
             .and_then(|root| tooling::android_build(&root, RELEASE_PACKAGES).map(|_| ())),
+        Some("android-bash-builtin") if args.next().is_none() => {
+            repository_root().and_then(|root| tooling::android_bash_builtin(&root).map(|_| ()))
+        }
+        Some("deploy-bash") => {
+            let rest: Vec<String> = args.collect();
+            match rest.as_slice() {
+                [flag, host] if flag == "--ssh" => {
+                    repository_root().and_then(|root| tooling::deploy_bash_ssh(&root, host))
+                }
+                _ => {
+                    usage();
+                    return ExitCode::from(2);
+                }
+            }
+        }
         Some("deploy") => repository_root().and_then(|root| {
             let rest: Vec<String> = args.collect();
             let (dest, target) = parse_deploy_args(&rest)?;

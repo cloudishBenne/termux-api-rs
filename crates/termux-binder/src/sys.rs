@@ -24,6 +24,7 @@ const SYS_CLOSE: usize = 57;
 const SYS_PIPE2: usize = 59;
 const SYS_READ: usize = 63;
 const SYS_PPOLL: usize = 73;
+const SYS_GETPID: usize = 172;
 const SYS_MUNMAP: usize = 215;
 const SYS_MMAP: usize = 222;
 const SYS_GETRANDOM: usize = 278;
@@ -165,6 +166,12 @@ fn sys_openat(nul_terminated_path: &[u8], flags: usize) -> Result<i32, i32> {
     } else {
         i32::try_from(ret).map_err(|_| 22)
     }
+}
+
+fn sys_getpid() -> i32 {
+    // SAFETY: `SYS_GETPID` (172 on aarch64) takes no arguments and always returns the current PID.
+    let ret = unsafe { syscall6(SYS_GETPID, 0, 0, 0, 0, 0, 0) };
+    i32::try_from(ret).unwrap_or(-1)
 }
 
 fn sys_close(fd: i32) {
@@ -320,6 +327,7 @@ pub fn poll_fds_aarch64(
 }
 
 pub struct RawBinderClient {
+    owner_pid: i32,
     fd: i32,
     devnull_fd: i32,
     diag_pipe: [i32; 2],
@@ -386,6 +394,7 @@ impl RawBinderClient {
         };
 
         Ok(Self {
+            owner_pid: sys_getpid(),
             fd,
             devnull_fd,
             diag_pipe,
@@ -393,6 +402,10 @@ impl RawBinderClient {
             map_len: BINDER_MAP_SIZE,
             pending_free: AtomicU64::new(0),
         })
+    }
+
+    fn is_current_process(&self) -> bool {
+        self.owner_pid == sys_getpid()
     }
 
     fn mmap_slice(&self, addr: u64, len: u64) -> Result<&[u8], BinderError> {
@@ -872,8 +885,9 @@ impl RawBinderClient {
 
 impl Drop for RawBinderClient {
     fn drop(&mut self) {
+        let same_proc = self.is_current_process();
         let pending = self.pending_free.swap(0, Ordering::AcqRel);
-        if pending != 0 {
+        if same_proc && pending != 0 {
             let mut cmds = [0_u8; 12];
             cmds[0..4].copy_from_slice(&BC_FREE_BUFFER.to_le_bytes());
             cmds[4..12].copy_from_slice(&pending.to_le_bytes());
@@ -881,7 +895,10 @@ impl Drop for RawBinderClient {
         }
         sys_close(self.diag_pipe[0]);
         sys_close(self.diag_pipe[1]);
-        sys_munmap(self.map_addr, self.map_len);
+        if same_proc {
+            // Binder mmap sets VM_DONTCOPY; only unmap in the process that created the mapping.
+            sys_munmap(self.map_addr, self.map_len);
+        }
         sys_close(self.devnull_fd);
         sys_close(self.fd);
     }
@@ -934,6 +951,12 @@ impl CachedSession {
 
 impl Drop for CachedSession {
     fn drop(&mut self) {
+        if !self.client.is_current_process() {
+            self.activity = None;
+            self.clipboard = None;
+            self.power = None;
+            return;
+        }
         if let Some(h) = self.activity.take() {
             self.client.release_handle(h);
         }
@@ -956,6 +979,13 @@ where
     let mut guard = mutex
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    if guard
+        .as_ref()
+        .is_some_and(|session| !session.client.is_current_process())
+    {
+        *guard = None;
+    }
 
     if guard.is_none() {
         *guard = Some(CachedSession::open()?);

@@ -1,6 +1,6 @@
 [package]
 name = "termux-ipc"
-description = "Pure-Rust Android Termux:API abstract-socket and cmd IPC transport"
+description = "Pure-Rust Android Termux:API abstract-socket, /dev/binder, and cmd IPC transport"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,7 +8,7 @@ repository.workspace = true
 rust-version.workspace = true
 
 [target.'cfg(target_os = "android")'.dependencies]
-getrandom.workspace = true
+termux-binder = { path = "../termux-binder" }
 
 [lints]
 workspace = true

@@ -1,0 +1,751 @@
+//! Encapsulated `aarch64-linux-android` raw `svc #0` syscalls and `/dev/binder` client.
+
+#![allow(unsafe_code)]
+
+use std::arch::asm;
+use std::io;
+use std::os::fd::{AsRawFd, BorrowedFd};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use crate::parcel::{
+    INTERFACE_TX, PING_TX, ParcelBuf, SHELL_COMMAND_TX, SM_CHECK_SERVICE_TX, TF_ACCEPT_FDS,
+    classify_shell_output, decode_string16, extract_handles,
+};
+use crate::{BinderError, ParcelReply, PollEvents, ServiceHandle};
+
+const SYS_IOCTL: usize = 29;
+const SYS_OPENAT: usize = 56;
+const SYS_CLOSE: usize = 57;
+const SYS_PIPE2: usize = 59;
+const SYS_READ: usize = 63;
+const SYS_PPOLL: usize = 73;
+const SYS_MUNMAP: usize = 215;
+const SYS_MMAP: usize = 222;
+const SYS_GETRANDOM: usize = 278;
+
+const AT_FDCWD: usize = usize::MAX - 99;
+const O_RDWR: usize = 2;
+const O_NONBLOCK: usize = 0o4000;
+const O_CLOEXEC: usize = 0o200_0000;
+const PROT_READ: usize = 1;
+const MAP_PRIVATE: usize = 2;
+const EINTR: i32 = 4;
+
+const BINDER_MAP_SIZE: usize = 128 * 1024;
+const BINDER_PROTOCOL_VERSION: i32 = 8;
+
+const BINDER_VERSION: usize = 0xC004_6209;
+const BINDER_WRITE_READ: usize = 0xC030_6201;
+const BINDER_SET_MAX_THREADS: usize = 0x4004_6205;
+
+const BC_TRANSACTION: u32 = 0x4040_6300;
+const BC_FREE_BUFFER: u32 = 0x4008_6303;
+const BC_INCREFS: u32 = 0x4004_6304;
+const BC_ACQUIRE: u32 = 0x4004_6305;
+const BC_RELEASE: u32 = 0x4004_6306;
+const BC_DECREFS: u32 = 0x4004_6307;
+
+const BR_ERROR: u32 = 0x8004_7200;
+const BR_OK: u32 = 0x0000_7201;
+const BR_TRANSACTION: u32 = 0x8040_7202;
+const BR_REPLY: u32 = 0x8040_7203;
+const BR_DEAD_REPLY: u32 = 0x0000_7205;
+const BR_TRANSACTION_COMPLETE: u32 = 0x0000_7206;
+const BR_INCREFS: u32 = 0x8010_7207;
+const BR_ACQUIRE: u32 = 0x8010_7208;
+const BR_RELEASE: u32 = 0x8010_7209;
+const BR_DECREFS: u32 = 0x8010_720A;
+const BR_NOOP: u32 = 0x0000_720C;
+const BR_SPAWN_LOOPER: u32 = 0x0000_720D;
+const BR_FINISHED: u32 = 0x0000_720E;
+const BR_FAILED_REPLY: u32 = 0x0000_7211;
+const BR_FROZEN_REPLY: u32 = 0x0000_7212;
+const BR_ONEWAY_SPAM_SUSPECT: u32 = 0x0000_7213;
+const BR_TRANSACTION_PENDING_FROZEN: u32 = 0x0000_7214;
+
+#[repr(C)]
+#[derive(Default)]
+struct BinderWriteRead {
+    write_size: u64,
+    write_consumed: u64,
+    write_buffer: u64,
+    read_size: u64,
+    read_consumed: u64,
+    read_buffer: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct BinderTransactionData {
+    target_handle: u64,
+    cookie: u64,
+    code: u32,
+    flags: u32,
+    sender_pid: i32,
+    sender_euid: u32,
+    data_size: u64,
+    offsets_size: u64,
+    data_buffer: u64,
+    data_offsets: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct KernelPollFd {
+    fd: i32,
+    events: i16,
+    revents: i16,
+}
+
+#[repr(C)]
+struct KernelTimespec {
+    tv_sec: i64,
+    tv_nsec: i64,
+}
+
+#[inline]
+unsafe fn syscall6(
+    nr: usize,
+    a0: usize,
+    a1: usize,
+    a2: usize,
+    a3: usize,
+    a4: usize,
+    a5: usize,
+) -> isize {
+    let ret: isize;
+    // SAFETY: Caller upholds the Linux AArch64 kernel ABI contract for syscall `nr`.
+    unsafe {
+        asm!(
+            "svc #0",
+            in("x8") nr,
+            inout("x0") a0 => ret,
+            in("x1") a1,
+            in("x2") a2,
+            in("x3") a3,
+            in("x4") a4,
+            in("x5") a5,
+            options(nostack),
+        );
+    }
+    ret
+}
+
+fn errno_from_ret(ret: isize) -> i32 {
+    i32::try_from(-ret).unwrap_or(i32::MAX)
+}
+
+fn fd_to_arg(fd: i32) -> Result<usize, i32> {
+    usize::try_from(fd).map_err(|_| 9)
+}
+
+fn sys_openat(nul_terminated_path: &[u8], flags: usize) -> Result<i32, i32> {
+    // SAFETY: `nul_terminated_path` is a valid NUL-terminated byte slice live across `svc #0`.
+    let ret = unsafe {
+        syscall6(
+            SYS_OPENAT,
+            AT_FDCWD,
+            nul_terminated_path.as_ptr().addr(),
+            flags,
+            0,
+            0,
+            0,
+        )
+    };
+    if ret < 0 {
+        Err(errno_from_ret(ret))
+    } else {
+        i32::try_from(ret).map_err(|_| 22)
+    }
+}
+
+fn sys_close(fd: i32) {
+    if let Ok(fd_arg) = fd_to_arg(fd) {
+        // SAFETY: Closing an owned kernel file descriptor has no memory aliasing preconditions.
+        let _ = unsafe { syscall6(SYS_CLOSE, fd_arg, 0, 0, 0, 0, 0) };
+    }
+}
+
+fn sys_ioctl(fd: i32, request: usize, arg_ptr: usize) -> Result<isize, i32> {
+    let fd_arg = fd_to_arg(fd)?;
+    // SAFETY: Caller passes a valid `arg_ptr` matching `request` on an open Binder fd.
+    let ret = unsafe { syscall6(SYS_IOCTL, fd_arg, request, arg_ptr, 0, 0, 0) };
+    if ret < 0 {
+        Err(errno_from_ret(ret))
+    } else {
+        Ok(ret)
+    }
+}
+
+fn sys_mmap_ro(len: usize, fd: i32) -> Result<usize, i32> {
+    let fd_arg = fd_to_arg(fd)?;
+    // SAFETY: Requests a kernel-chosen (`addr = 0`) read-only private Binder buffer mapping.
+    let ret = unsafe { syscall6(SYS_MMAP, 0, len, PROT_READ, MAP_PRIVATE, fd_arg, 0) };
+    if ret <= 0 {
+        Err(if ret == 0 { 12 } else { errno_from_ret(ret) })
+    } else {
+        usize::try_from(ret).map_err(|_| 12)
+    }
+}
+
+fn sys_munmap(addr: usize, len: usize) {
+    // SAFETY: Unmaps the exact `[addr .. addr + len]` mapping created by `sys_mmap_ro`.
+    let _ = unsafe { syscall6(SYS_MUNMAP, addr, len, 0, 0, 0, 0) };
+}
+
+fn sys_pipe2(flags: usize) -> Result<[i32; 2], i32> {
+    let mut fds = [-1_i32; 2];
+    // SAFETY: `fds` points to a valid writable `[i32; 2]` stack array.
+    let ret = unsafe { syscall6(SYS_PIPE2, fds.as_mut_ptr().addr(), flags, 0, 0, 0, 0) };
+    if ret < 0 {
+        Err(errno_from_ret(ret))
+    } else {
+        Ok(fds)
+    }
+}
+
+fn sys_read(fd: i32, buf: &mut [u8]) -> Result<usize, i32> {
+    let fd_arg = fd_to_arg(fd)?;
+    // SAFETY: `buf` is a valid mutable byte slice of length `buf.len()`.
+    let ret = unsafe {
+        syscall6(
+            SYS_READ,
+            fd_arg,
+            buf.as_mut_ptr().addr(),
+            buf.len(),
+            0,
+            0,
+            0,
+        )
+    };
+    if ret < 0 {
+        Err(errno_from_ret(ret))
+    } else {
+        usize::try_from(ret).map_err(|_| 22)
+    }
+}
+
+pub fn fill_random_aarch64(buf: &mut [u8]) -> Result<(), BinderError> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        let tail = &mut buf[filled..];
+        // SAFETY: `tail` is a valid mutable slice for `SYS_GETRANDOM` (`flags = 0`).
+        let ret = unsafe {
+            syscall6(
+                SYS_GETRANDOM,
+                tail.as_mut_ptr().addr(),
+                tail.len(),
+                0,
+                0,
+                0,
+                0,
+            )
+        };
+        if ret < 0 {
+            let err = errno_from_ret(ret);
+            if err == EINTR {
+                continue;
+            }
+            return Err(BinderError::Unavailable(format!(
+                "getrandom syscall failed (errno {err})"
+            )));
+        }
+        let n = usize::try_from(ret).unwrap_or(0);
+        if n == 0 {
+            return Err(BinderError::Unavailable(
+                "getrandom returned 0 bytes".to_owned(),
+            ));
+        }
+        filled += n;
+    }
+    Ok(())
+}
+
+pub fn poll_fds_aarch64(
+    fd0: Option<(BorrowedFd<'_>, PollEvents)>,
+    fd1: Option<(BorrowedFd<'_>, PollEvents)>,
+    timeout: Duration,
+) -> io::Result<(PollEvents, PollEvents)> {
+    let deadline = Instant::now() + timeout;
+    let mut pfds = [
+        KernelPollFd {
+            fd: fd0.map_or(-1, |(f, _)| f.as_raw_fd()),
+            events: fd0.map_or(0, |(_, e)| e.bits()),
+            revents: 0,
+        },
+        KernelPollFd {
+            fd: fd1.map_or(-1, |(f, _)| f.as_raw_fd()),
+            events: fd1.map_or(0, |(_, e)| e.bits()),
+            revents: 0,
+        },
+    ];
+
+    loop {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        let ts = KernelTimespec {
+            tv_sec: i64::try_from(rem.as_secs()).unwrap_or(i64::MAX),
+            tv_nsec: i64::from(rem.subsec_nanos()),
+        };
+        pfds[0].revents = 0;
+        pfds[1].revents = 0;
+        // SAFETY: `pfds` (2 elements) and `ts` live on the stack; `BorrowedFd` guarantees live FDs.
+        let ret = unsafe {
+            syscall6(
+                SYS_PPOLL,
+                pfds.as_mut_ptr().addr(),
+                pfds.len(),
+                (&raw const ts).addr(),
+                0,
+                8,
+                0,
+            )
+        };
+        if ret < 0 {
+            let err = errno_from_ret(ret);
+            if err == EINTR {
+                continue;
+            }
+            return Err(io::Error::from_raw_os_error(err));
+        }
+        return Ok((PollEvents(pfds[0].revents), PollEvents(pfds[1].revents)));
+    }
+}
+
+pub struct RawBinderClient {
+    fd: i32,
+    devnull_fd: i32,
+    map_addr: usize,
+    map_len: usize,
+}
+
+enum ReadAction {
+    Continue,
+    Replied(ParcelReply),
+}
+
+impl RawBinderClient {
+    pub fn open() -> Result<Self, BinderError> {
+        let fd = sys_openat(b"/dev/binder\0", O_RDWR | O_CLOEXEC)
+            .map_err(|e| BinderError::Unavailable(format!("open /dev/binder errno {e}")))?;
+        let devnull_fd = match sys_openat(b"/dev/null\0", O_RDWR | O_CLOEXEC) {
+            Ok(d) => d,
+            Err(e) => {
+                sys_close(fd);
+                return Err(BinderError::Unavailable(format!(
+                    "open /dev/null errno {e}"
+                )));
+            }
+        };
+
+        let mut version: i32 = 0;
+        if let Err(e) = sys_ioctl(fd, BINDER_VERSION, (&raw mut version).addr()) {
+            sys_close(devnull_fd);
+            sys_close(fd);
+            return Err(BinderError::Unavailable(format!(
+                "BINDER_VERSION ioctl errno {e}"
+            )));
+        }
+        if version != BINDER_PROTOCOL_VERSION {
+            sys_close(devnull_fd);
+            sys_close(fd);
+            return Err(BinderError::Unavailable(format!(
+                "unsupported binder protocol version {version}"
+            )));
+        }
+
+        let mut max_threads: u32 = 0;
+        let _ = sys_ioctl(fd, BINDER_SET_MAX_THREADS, (&raw mut max_threads).addr());
+
+        let map_addr = match sys_mmap_ro(BINDER_MAP_SIZE, fd) {
+            Ok(addr) => addr,
+            Err(e) => {
+                sys_close(devnull_fd);
+                sys_close(fd);
+                return Err(BinderError::Unavailable(format!("binder mmap errno {e}")));
+            }
+        };
+
+        Ok(Self {
+            fd,
+            devnull_fd,
+            map_addr,
+            map_len: BINDER_MAP_SIZE,
+        })
+    }
+
+    fn mmap_slice(&self, addr: u64, len: u64) -> Result<&[u8], BinderError> {
+        if len == 0 {
+            return Ok(&[]);
+        }
+        let base = u64::try_from(self.map_addr).map_err(|_| BinderError::Protocol("mmap base"))?;
+        let map_len = u64::try_from(self.map_len).map_err(|_| BinderError::Protocol("mmap len"))?;
+        let end = base
+            .checked_add(map_len)
+            .ok_or(BinderError::Protocol("mmap range overflow"))?;
+        let slice_end = addr
+            .checked_add(len)
+            .ok_or(BinderError::Protocol("reply slice overflow"))?;
+        if addr < base || slice_end > end {
+            return Err(BinderError::Protocol("reply buffer outside binder mmap"));
+        }
+        let offset =
+            usize::try_from(addr - base).map_err(|_| BinderError::Protocol("offset overflow"))?;
+        let size = usize::try_from(len).map_err(|_| BinderError::Protocol("size overflow"))?;
+        let ptr = std::ptr::with_exposed_provenance::<u8>(self.map_addr.saturating_add(offset));
+        // SAFETY: Bounds-checked within `[self.map_addr .. self.map_addr + self.map_len]`
+        // and copied out before `BC_FREE_BUFFER` releases the kernel buffer.
+        let slice = unsafe { std::slice::from_raw_parts(ptr, size) };
+        Ok(slice)
+    }
+
+    fn write_commands(&self, cmds: &[u8]) {
+        if cmds.is_empty() {
+            return;
+        }
+        let Ok(write_size) = u64::try_from(cmds.len()) else {
+            return;
+        };
+        let Ok(write_buffer) = u64::try_from(cmds.as_ptr().addr()) else {
+            return;
+        };
+        let mut bwr = BinderWriteRead {
+            write_size,
+            write_buffer,
+            ..Default::default()
+        };
+        let _ = sys_ioctl(self.fd, BINDER_WRITE_READ, (&raw mut bwr).addr());
+    }
+
+    fn acquire_handles_and_free(&self, handles: &[u32], buffer_addr: u64) {
+        let mut cmds = Vec::with_capacity(handles.len() * 16 + 12);
+        for &handle in handles {
+            cmds.extend_from_slice(&BC_INCREFS.to_le_bytes());
+            cmds.extend_from_slice(&handle.to_le_bytes());
+            cmds.extend_from_slice(&BC_ACQUIRE.to_le_bytes());
+            cmds.extend_from_slice(&handle.to_le_bytes());
+        }
+        if buffer_addr != 0 {
+            cmds.extend_from_slice(&BC_FREE_BUFFER.to_le_bytes());
+            cmds.extend_from_slice(&buffer_addr.to_le_bytes());
+        }
+        self.write_commands(&cmds);
+    }
+
+    pub fn release_handle(&self, handle: ServiceHandle) {
+        if handle.0 == 0 {
+            return;
+        }
+        let mut cmds = [0_u8; 16];
+        cmds[0..4].copy_from_slice(&BC_RELEASE.to_le_bytes());
+        cmds[4..8].copy_from_slice(&handle.0.to_le_bytes());
+        cmds[8..12].copy_from_slice(&BC_DECREFS.to_le_bytes());
+        cmds[12..16].copy_from_slice(&handle.0.to_le_bytes());
+        self.write_commands(&cmds);
+    }
+
+    fn parse_read_buffer(&self, rbuf: &[u8]) -> Result<ReadAction, BinderError> {
+        let txn_size = std::mem::size_of::<BinderTransactionData>();
+        let mut pos = 0_usize;
+        while let Some(cmd_bytes) = rbuf.get(pos..pos + 4) {
+            let cmd = u32::from_le_bytes([cmd_bytes[0], cmd_bytes[1], cmd_bytes[2], cmd_bytes[3]]);
+            pos += 4;
+            match cmd {
+                BR_NOOP
+                | BR_OK
+                | BR_TRANSACTION_COMPLETE
+                | BR_SPAWN_LOOPER
+                | BR_FINISHED
+                | BR_ONEWAY_SPAM_SUSPECT
+                | BR_TRANSACTION_PENDING_FROZEN => {}
+                BR_INCREFS | BR_ACQUIRE | BR_RELEASE | BR_DECREFS => {
+                    pos = pos
+                        .checked_add(16)
+                        .ok_or(BinderError::Protocol("ref cmd overflow"))?;
+                }
+                BR_TRANSACTION => {
+                    pos = pos
+                        .checked_add(txn_size)
+                        .ok_or(BinderError::Protocol("tx cmd overflow"))?;
+                }
+                BR_ERROR => {
+                    let eb = rbuf
+                        .get(pos..pos + 4)
+                        .ok_or(BinderError::Protocol("truncated BR_ERROR"))?;
+                    let code = i32::from_le_bytes([eb[0], eb[1], eb[2], eb[3]]);
+                    return Err(BinderError::Unavailable(format!("BR_ERROR({code})")));
+                }
+                BR_DEAD_REPLY => {
+                    return Err(BinderError::Unavailable("BR_DEAD_REPLY".to_owned()));
+                }
+                BR_FROZEN_REPLY => {
+                    return Err(BinderError::Unavailable("BR_FROZEN_REPLY".to_owned()));
+                }
+                BR_FAILED_REPLY => {
+                    return Err(BinderError::CommandFailed("BR_FAILED_REPLY".to_owned()));
+                }
+                BR_REPLY => {
+                    let raw_reply = rbuf
+                        .get(pos..pos + txn_size)
+                        .ok_or(BinderError::Protocol("truncated BR_REPLY"))?;
+                    let mut reply = BinderTransactionData::default();
+                    // SAFETY: `raw_reply.len() == size_of::<BinderTransactionData>()` and `reply` is POD.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            raw_reply.as_ptr(),
+                            (&raw mut reply).cast::<u8>(),
+                            txn_size,
+                        );
+                    }
+                    let data = self
+                        .mmap_slice(reply.data_buffer, reply.data_size)?
+                        .to_vec();
+                    let offs = self.mmap_slice(reply.data_offsets, reply.offsets_size)?;
+                    let raw_handles =
+                        extract_handles(&data, offs).map_err(BinderError::Protocol)?;
+                    self.acquire_handles_and_free(&raw_handles, reply.data_buffer);
+                    let handles = raw_handles.into_iter().map(ServiceHandle).collect();
+                    return Ok(ReadAction::Replied(ParcelReply { data, handles }));
+                }
+                _ => return Err(BinderError::Protocol("unhandled binder driver return code")),
+            }
+        }
+        Ok(ReadAction::Continue)
+    }
+
+    pub fn transact(
+        &self,
+        handle: ServiceHandle,
+        code: u32,
+        flags: u32,
+        parcel: &ParcelBuf,
+    ) -> Result<ParcelReply, BinderError> {
+        let data_size = u64::try_from(parcel.data().len())
+            .map_err(|_| BinderError::Protocol("parcel data size overflow"))?;
+        let offsets_size = u64::try_from(parcel.offsets().len().saturating_mul(8))
+            .map_err(|_| BinderError::Protocol("parcel offsets size overflow"))?;
+        let data_buffer = u64::try_from(parcel.data().as_ptr().addr())
+            .map_err(|_| BinderError::Protocol("parcel data ptr overflow"))?;
+        let data_offsets = u64::try_from(parcel.offsets().as_ptr().addr())
+            .map_err(|_| BinderError::Protocol("parcel offsets ptr overflow"))?;
+
+        let txn = BinderTransactionData {
+            target_handle: u64::from(handle.0),
+            cookie: 0,
+            code,
+            flags,
+            sender_pid: 0,
+            sender_euid: 0,
+            data_size,
+            offsets_size,
+            data_buffer,
+            data_offsets,
+        };
+
+        let mut wbuf = [0_u8; 4 + std::mem::size_of::<BinderTransactionData>()];
+        wbuf[0..4].copy_from_slice(&BC_TRANSACTION.to_le_bytes());
+        // SAFETY: `wbuf[4..]` has exact capacity `size_of::<BinderTransactionData>()`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                (&raw const txn).cast::<u8>(),
+                wbuf.as_mut_ptr().add(4),
+                std::mem::size_of::<BinderTransactionData>(),
+            );
+        }
+
+        let wbuf_len = u64::try_from(wbuf.len()).map_err(|_| BinderError::Protocol("wbuf len"))?;
+        let wbuf_addr =
+            u64::try_from(wbuf.as_ptr().addr()).map_err(|_| BinderError::Protocol("wbuf ptr"))?;
+        let mut rbuf = [0_u8; 256];
+        let rbuf_len = u64::try_from(rbuf.len()).map_err(|_| BinderError::Protocol("rbuf len"))?;
+        let rbuf_addr = u64::try_from(rbuf.as_mut_ptr().addr())
+            .map_err(|_| BinderError::Protocol("rbuf ptr"))?;
+
+        let mut send_tx = true;
+        loop {
+            let mut bwr = BinderWriteRead {
+                write_size: if send_tx { wbuf_len } else { 0 },
+                write_buffer: if send_tx { wbuf_addr } else { 0 },
+                read_size: rbuf_len,
+                read_buffer: rbuf_addr,
+                ..Default::default()
+            };
+            match sys_ioctl(self.fd, BINDER_WRITE_READ, (&raw mut bwr).addr()) {
+                Ok(_) => {
+                    if bwr.write_consumed > 0 {
+                        send_tx = false;
+                    }
+                }
+                Err(EINTR) => {
+                    if bwr.write_consumed > 0 {
+                        send_tx = false;
+                    }
+                    continue;
+                }
+                Err(e) => {
+                    return Err(BinderError::Unavailable(format!(
+                        "BINDER_WRITE_READ ioctl errno {e}"
+                    )));
+                }
+            }
+            let consumed = usize::try_from(bwr.read_consumed)
+                .map_err(|_| BinderError::Protocol("read_consumed overflow"))?
+                .min(rbuf.len());
+            if let ReadAction::Replied(reply) = self.parse_read_buffer(&rbuf[..consumed])? {
+                return Ok(reply);
+            }
+        }
+    }
+
+    pub fn check_service(&self, name: &str) -> Result<ServiceHandle, BinderError> {
+        let mut parcel = ParcelBuf::new();
+        parcel
+            .write_interface_token("android.os.IServiceManager")
+            .map_err(BinderError::Protocol)?;
+        parcel.write_string16(name).map_err(BinderError::Protocol)?;
+        let reply = self.transact(
+            ServiceHandle(0),
+            SM_CHECK_SERVICE_TX,
+            TF_ACCEPT_FDS,
+            &parcel,
+        )?;
+        let status_bytes = reply
+            .data
+            .get(0..4)
+            .ok_or(BinderError::Protocol("short checkService reply"))?;
+        let status = i32::from_le_bytes([
+            status_bytes[0],
+            status_bytes[1],
+            status_bytes[2],
+            status_bytes[3],
+        ]);
+        if status != 0 {
+            return Err(BinderError::RemoteException(status));
+        }
+        reply.handles.first().copied().ok_or_else(|| {
+            BinderError::Unavailable(format!("service {name:?} returned null binder handle"))
+        })
+    }
+
+    pub fn ping(&self, handle: ServiceHandle) -> Result<(), BinderError> {
+        let empty = ParcelBuf::new();
+        let _ = self.transact(handle, PING_TX, 0, &empty)?;
+        Ok(())
+    }
+
+    pub fn interface_descriptor(&self, handle: ServiceHandle) -> Result<String, BinderError> {
+        let empty = ParcelBuf::new();
+        let reply = self.transact(handle, INTERFACE_TX, 0, &empty)?;
+        decode_string16(&reply.data).map_err(BinderError::Protocol)
+    }
+
+    pub fn shell_command(&self, handle: ServiceHandle, args: &[String]) -> Result<(), BinderError> {
+        let [pipe_r, pipe_w] = sys_pipe2(O_CLOEXEC | O_NONBLOCK)
+            .map_err(|e| BinderError::Unavailable(format!("pipe2 errno {e}")))?;
+
+        let build_res = (|| -> Result<ParcelBuf, &'static str> {
+            let mut p = ParcelBuf::new();
+            p.write_fd(self.devnull_fd)?;
+            p.write_fd(pipe_w)?;
+            p.write_fd(pipe_w)?;
+            let arg_count = i32::try_from(args.len()).map_err(|_| "too many shell command args")?;
+            p.write_i32(arg_count);
+            for arg in args {
+                p.write_string16(arg)?;
+            }
+            p.write_null_binder();
+            p.write_null_binder();
+            Ok(p)
+        })();
+
+        let parcel = match build_res {
+            Ok(p) => p,
+            Err(msg) => {
+                sys_close(pipe_w);
+                sys_close(pipe_r);
+                return Err(BinderError::Protocol(msg));
+            }
+        };
+
+        let tx_res = self.transact(handle, SHELL_COMMAND_TX, TF_ACCEPT_FDS, &parcel);
+        sys_close(pipe_w);
+
+        let mut diag_buf = [0_u8; 512];
+        let diag_len = sys_read(pipe_r, &mut diag_buf).unwrap_or(0);
+        sys_close(pipe_r);
+
+        let reply = tx_res?;
+        let status_bytes = reply.data.get(0..4).ok_or(BinderError::Protocol(
+            "short SHELL_COMMAND_TRANSACTION reply",
+        ))?;
+        let exc = i32::from_le_bytes([
+            status_bytes[0],
+            status_bytes[1],
+            status_bytes[2],
+            status_bytes[3],
+        ]);
+        if exc != 0 {
+            return Err(BinderError::RemoteException(exc));
+        }
+        classify_shell_output(&diag_buf[..diag_len]).map_err(BinderError::CommandFailed)
+    }
+}
+
+impl Drop for RawBinderClient {
+    fn drop(&mut self) {
+        sys_munmap(self.map_addr, self.map_len);
+        sys_close(self.devnull_fd);
+        sys_close(self.fd);
+    }
+}
+
+struct CachedActivity {
+    client: RawBinderClient,
+    activity: ServiceHandle,
+}
+
+impl CachedActivity {
+    fn open() -> Result<Self, BinderError> {
+        let client = RawBinderClient::open()?;
+        let activity = client.check_service("activity")?;
+        Ok(Self { client, activity })
+    }
+}
+
+impl Drop for CachedActivity {
+    fn drop(&mut self) {
+        self.client.release_handle(self.activity);
+    }
+}
+
+static GLOBAL_ACTIVITY: OnceLock<Mutex<Option<CachedActivity>>> = OnceLock::new();
+
+pub fn shell_activity_aarch64(args: &[String]) -> Result<(), BinderError> {
+    let mutex = GLOBAL_ACTIVITY.get_or_init(|| Mutex::new(None));
+    let mut guard = mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    if guard.is_none() {
+        *guard = Some(CachedActivity::open()?);
+    }
+
+    let first_try = match guard.as_ref() {
+        Some(cached) => cached.client.shell_command(cached.activity, args),
+        None => return Err(BinderError::Unavailable("binder cache empty".to_owned())),
+    };
+
+    match first_try {
+        Ok(()) => Ok(()),
+        Err(BinderError::Unavailable(_)) => {
+            *guard = None;
+            let fresh = CachedActivity::open()?;
+            let retry = fresh.client.shell_command(fresh.activity, args);
+            if retry.is_ok() {
+                *guard = Some(fresh);
+            }
+            retry
+        }
+        Err(err) => Err(err),
+    }
+}

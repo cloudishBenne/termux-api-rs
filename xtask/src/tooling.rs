@@ -8,6 +8,10 @@ use std::process::{Command, Stdio};
 use std::os::unix::fs::PermissionsExt;
 
 pub const ANDROID_TARGET: &str = "aarch64-unknown-linux-musl";
+pub const ANDROID_NDK_TARGET: &str = "aarch64-linux-android";
+pub const BASH_BUILTIN_PKG: &str = "termux-bash-builtin";
+pub const BASH_BUILTIN_SO: &str = "libtermux_api_bash.so";
+const ELF_TYPE_DYN: u16 = 3;
 const ELF_MAGIC: [u8; 4] = *b"\x7fELF";
 const ELF_CLASS_64: u8 = 2;
 const ELF_DATA_LSB: u8 = 1;
@@ -166,6 +170,142 @@ pub fn verify_elf_aarch64_static_bytes(bytes: &[u8]) -> Result<(), String> {
             );
         }
     }
+    Ok(())
+}
+
+pub fn verify_elf_aarch64_cdylib_bytes(bytes: &[u8]) -> Result<(), String> {
+    verify_elf_aarch64_static_bytes(bytes)?;
+    let e_type = u16::from_le_bytes([bytes[16], bytes[17]]);
+    if e_type != ELF_TYPE_DYN {
+        return Err(format!(
+            "expected ET_DYN shared object ({ELF_TYPE_DYN}), got e_type={e_type}"
+        ));
+    }
+    Ok(())
+}
+
+fn verify_elf_aarch64_cdylib_file(path: &Path) -> Result<(), String> {
+    let mut file =
+        File::open(path).map_err(|err| format!("failed to open {}: {err}", path.display()))?;
+    let mut buf = vec![0_u8; 4096];
+    let n = file
+        .read(&mut buf)
+        .map_err(|err| format!("failed to read ELF headers of {}: {err}", path.display()))?;
+    buf.truncate(n);
+    verify_elf_aarch64_cdylib_bytes(&buf)
+        .map_err(|err| format!("{} failed AArch64 cdylib check: {err}", path.display()))
+}
+
+fn find_android_ndk_clang() -> Result<PathBuf, String> {
+    let mut candidates = Vec::new();
+    for var in ["ANDROID_NDK_HOME", "ANDROID_NDK_ROOT"] {
+        if let Ok(path) = env::var(var) {
+            candidates.push(PathBuf::from(path));
+        }
+    }
+    if let Ok(home) = env::var("HOME") {
+        let ndk_parent = PathBuf::from(home).join("Android/Sdk/ndk");
+        if let Ok(entries) = fs::read_dir(&ndk_parent) {
+            let mut dirs: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_dir())
+                .collect();
+            dirs.sort_by(|a, b| b.cmp(a));
+            candidates.extend(dirs);
+        }
+    }
+    for ndk in candidates {
+        let clang =
+            ndk.join("toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang");
+        if clang.is_file() {
+            return Ok(clang);
+        }
+    }
+    Err(
+        "Android NDK clang (aarch64-linux-android24-clang) not found under ANDROID_NDK_HOME or ~/Android/Sdk/ndk/"
+            .to_owned(),
+    )
+}
+
+pub fn android_bash_builtin(root: &Path) -> Result<PathBuf, String> {
+    let clang = find_android_ndk_clang()?;
+    let rustflags = "-C link-arg=-Wl,-z,max-page-size=16384";
+
+    let mut clippy = Command::new("cargo");
+    clippy
+        .current_dir(root)
+        .args([
+            "clippy",
+            "--target",
+            ANDROID_NDK_TARGET,
+            "-p",
+            BASH_BUILTIN_PKG,
+            "--lib",
+            "--",
+            "-D",
+            "warnings",
+        ])
+        .env("CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER", &clang)
+        .env("CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS", rustflags);
+    run_cmd(clippy)?;
+
+    let mut build = Command::new("cargo");
+    build
+        .current_dir(root)
+        .args([
+            "build",
+            "--release",
+            "--target",
+            ANDROID_NDK_TARGET,
+            "-p",
+            BASH_BUILTIN_PKG,
+        ])
+        .env("CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER", &clang)
+        .env("CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS", rustflags);
+    run_cmd(build)?;
+
+    let so_path = root
+        .join("target")
+        .join(ANDROID_NDK_TARGET)
+        .join("release")
+        .join(BASH_BUILTIN_SO);
+    verify_elf_aarch64_cdylib_file(&so_path)?;
+    println!(
+        "verified AArch64 ET_DYN cdylib (16 KiB aligned, 0 PT_INTERP): {}",
+        so_path.display()
+    );
+    Ok(so_path)
+}
+
+pub fn deploy_bash_ssh(root: &Path, host: &str) -> Result<(), String> {
+    validate_ssh_host(host)?;
+    let src = android_bash_builtin(root)?;
+    let lsha = sha256_file(&src)?;
+    let file =
+        File::open(&src).map_err(|err| format!("failed to open {}: {err}", src.display()))?;
+
+    let remote_install = format!(
+        "mkdir -p \"$HOME/.local/lib\" && cat > \"$HOME/.local/lib/{BASH_BUILTIN_SO}.new\" && chmod 755 \"$HOME/.local/lib/{BASH_BUILTIN_SO}.new\" && mv -f \"$HOME/.local/lib/{BASH_BUILTIN_SO}.new\" \"$HOME/.local/lib/{BASH_BUILTIN_SO}\""
+    );
+    let mut push = Command::new("ssh");
+    push.args(["-o", "BatchMode=yes", "--", host, &remote_install])
+        .stdin(Stdio::from(file));
+    run_cmd(push)?;
+
+    let remote_sha_cmd = format!("sha256sum \"$HOME/.local/lib/{BASH_BUILTIN_SO}\"");
+    let mut verify = Command::new("ssh");
+    verify.args(["-n", "-o", "BatchMode=yes", "--", host, &remote_sha_cmd]);
+    let stdout = capture_cmd(verify)?;
+    let rsha = stdout.split_whitespace().next().ok_or_else(|| {
+        format!("unexpected remote sha256sum output for {BASH_BUILTIN_SO} on {host}")
+    })?;
+    if lsha != rsha {
+        return Err(format!(
+            "SHA256 mismatch for {BASH_BUILTIN_SO} on {host}: local={lsha} remote={rsha}"
+        ));
+    }
+    println!("deployed {BASH_BUILTIN_SO} -> {host}:~/.local/lib/{BASH_BUILTIN_SO} (SHA256 {lsha})");
     Ok(())
 }
 
@@ -389,7 +529,10 @@ pub fn deps_check(root: &Path, strict: bool) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{DeployTarget, PT_INTERP, validate_ssh_host, verify_elf_aarch64_static_bytes};
+    use super::{
+        DeployTarget, ELF_TYPE_DYN, PT_INTERP, validate_ssh_host, verify_elf_aarch64_cdylib_bytes,
+        verify_elf_aarch64_static_bytes,
+    };
 
     #[test]
     fn elf_aarch64_static_header_validation_is_fail_closed() {
@@ -403,6 +546,10 @@ mod tests {
         valid[56..58].copy_from_slice(&1_u16.to_le_bytes());
         valid[64..68].copy_from_slice(&1_u32.to_le_bytes()); // PT_LOAD
         assert!(verify_elf_aarch64_static_bytes(&valid).is_ok());
+        let mut cdylib = valid;
+        cdylib[16..18].copy_from_slice(&ELF_TYPE_DYN.to_le_bytes());
+        assert!(verify_elf_aarch64_cdylib_bytes(&cdylib).is_ok());
+        assert!(verify_elf_aarch64_cdylib_bytes(&valid).is_err());
 
         let mut dynamic = valid;
         dynamic[64..68].copy_from_slice(&PT_INTERP.to_le_bytes());

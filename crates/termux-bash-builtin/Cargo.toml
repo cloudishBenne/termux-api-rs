@@ -1,0 +1,24 @@
+[package]
+name = "termux-bash-builtin"
+description = "Zero-fork pure-Rust Bash 5 loadable builtins backed by direct /dev/binder IPC"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "termux_api_bash"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+termux-binder = { path = "../termux-binder" }
+termux-ipc = { path = "../termux-ipc" }
+
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+all = "warn"
+pedantic = "warn"
+undocumented_unsafe_blocks = "deny"

@@ -1,3 +1,5 @@
+mod doctor;
+
 use std::env;
 use std::io::{self, Read, Write};
 use std::path::Path;
@@ -179,7 +181,7 @@ fn run_open_url(args: &[String]) -> Result<(), String> {
 
 fn print_usage() {
     println!(
-        "termux-api-rs {}\n\nUsage:\n  termux-api-rs <applet> [args...]\n  termux-api-rs --list\n\nSupported multi-call applets:",
+        "termux-api-rs {}\n\nUsage:\n  termux-api-rs <applet> [args...]\n  termux-api-rs doctor [--status | --json]\n  termux-api-rs --list\n\nSupported multi-call applets:",
         env!("CARGO_PKG_VERSION")
     );
     for applet in APPLETS {
@@ -221,6 +223,7 @@ fn main() -> ExitCode {
             println!("termux-api-rs {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
+        Some("doctor") => doctor::run_doctor(&raw[2..]),
         Some("--list") => {
             for applet in APPLETS {
                 println!("{applet}");

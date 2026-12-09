@@ -1,0 +1,16 @@
+[package]
+name = "termux-binder"
+description = "Zero-dependency pure-Rust Android /dev/binder transport and syscall primitives"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+all = "warn"
+pedantic = "warn"
+undocumented_unsafe_blocks = "deny"

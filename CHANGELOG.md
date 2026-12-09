@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `crates/termux-binder`: Zero-dependency pure-Rust Android `/dev/binder` client and Linux `aarch64` `svc #0` syscall layer (`0` external crates in `Cargo.lock`, `0` `libc` crate, `0` `libbinder_ndk.so`), achieving 12-29 us native Android system-service `PING_TRANSACTION` RTT, sub-millisecond warm `shell_activity` execution, and fail-closed non-blocking pipe error classification.
+- 3-tier fail-closed IPC transport in `termux-ipc` (`/dev/binder` + `ppoll(2)` abstract sockets -> `/system/bin/cmd` -> stock Termux scripts, with `TERMUX_API_RS_DISABLE_BINDER=1` override and zero-clone scoped concurrent `stdin` socket feeding).
+- Standalone `binder_microbench` example benchmarking `activity`, `power`, `clipboard`, `audio`, `display`, and `SurfaceFlinger` directly over `/dev/binder`.
+
 - Initial pure-Rust workspace (`termux-ipc`, `termux-api-rs` multi-call CLI, `xtask` Android NDK
   build/clippy/deploy/deps-check automation).
 - Phase 1 baseline applets: `termux-clipboard-get`, `termux-clipboard-set`, `termux-wake-lock`,

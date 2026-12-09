@@ -1,8 +1,10 @@
 //! Pure-Rust fast-path IPC transport for Android Termux and `Termux:API`.
 //!
-//! Bypasses the slow `$PREFIX/bin/am` ART JVM cold start (~350 ms) by talking
-//! directly to `/system/bin/cmd` and abstract Unix sockets with zero-polling
-//! kernel blocking (`accept(2)` / `waitpid(2)`).
+//! Uses a 3-tier fail-closed hierarchy:
+//! 1. Direct `/dev/binder` (`SHELL_COMMAND_TRANSACTION` via `termux-binder`) + zero-thread
+//!    non-blocking abstract Unix sockets (`ppoll(2)`).
+//! 2. `/system/bin/cmd` + kernel-blocking abstract Unix sockets.
+//! 3. Caller fallback to stock `/data/data/com.termux/files/usr/bin/termux-*`.
 
 use std::env;
 use std::error::Error;
@@ -124,12 +126,7 @@ impl ApiRequest {
         self
     }
 
-    /// Controls whether `invoke_api` waits for `/system/bin/cmd` teardown after
-    /// the abstract output socket has already reached EOF.
-    ///
-    /// Long-lived library callers should keep `true` (default) to reap children
-    /// deterministically. Short-lived oneshot CLIs may set `false` to save the
-    /// ~1-2 ms post-EOF `cmd` process teardown latency.
+    /// Controls whether the `/system/bin/cmd` fallback waits for child teardown after EOF.
     #[must_use]
     pub fn wait_for_cmd_exit(mut self, wait: bool) -> Self {
         self.wait_for_cmd_exit = wait;
@@ -234,9 +231,10 @@ mod android {
     };
     use std::env;
     use std::fmt::Write as _;
-    use std::io::{self, Read, Write};
+    use std::io::{self, ErrorKind, Read, Write};
     use std::net::Shutdown;
     use std::os::android::net::SocketAddrExt;
+    use std::os::fd::AsFd;
     use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
     use std::process::{Child, Command, ExitStatus, Stdio};
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -244,9 +242,12 @@ mod android {
     use std::thread::{self, JoinHandle};
     use std::time::{Duration, Instant};
 
+    use termux_binder::{BinderError, PollEvents};
+
     struct InvokeTimings {
+        transport: &'static str,
         bind: u128,
-        spawn: u128,
+        dispatch: u128,
         out_accept: u128,
         out_eof: u128,
         reap: u128,
@@ -258,28 +259,41 @@ mod android {
         env::var_os("TERMUX_API_RS_PROFILE").is_some()
     }
 
+    fn binder_enabled() -> bool {
+        termux_binder::is_supported() && env::var_os("TERMUX_API_RS_DISABLE_BINDER").is_none()
+    }
+
     fn emit_invoke_profile(method: &str, t: &InvokeTimings) {
-        let dt_spawn = t.spawn.saturating_sub(t.bind);
-        let dt_accept = t.out_accept.saturating_sub(t.spawn);
+        let dt_dispatch = t.dispatch.saturating_sub(t.bind);
+        let dt_accept = t.out_accept.saturating_sub(t.dispatch);
         let dt_eof = t.out_eof.saturating_sub(t.out_accept);
         let dt_reap = t.reap.saturating_sub(t.out_eof);
         let dt_tail = t.total.saturating_sub(t.reap);
         if let Some((in_acc, in_wr)) = t.in_times {
             eprintln!(
-                "[profile] method={method} total={}us | bind={} spawn={} out_accept={} out_eof={} reap={} tail={} | in_accept@{} in_write@{}",
-                t.total, t.bind, dt_spawn, dt_accept, dt_eof, dt_reap, dt_tail, in_acc, in_wr
+                "[profile] transport={} method={method} total={}us | bind={} tx={} out_accept={} out_eof={} reap={} tail={} | in_accept@{} in_write@{}",
+                t.transport,
+                t.total,
+                t.bind,
+                dt_dispatch,
+                dt_accept,
+                dt_eof,
+                dt_reap,
+                dt_tail,
+                in_acc,
+                in_wr
             );
         } else {
             eprintln!(
-                "[profile] method={method} total={}us | bind={} spawn={} out_accept={} out_eof={} reap={} tail={}",
-                t.total, t.bind, dt_spawn, dt_accept, dt_eof, dt_reap, dt_tail
+                "[profile] transport={} method={method} total={}us | bind={} tx={} out_accept={} out_eof={} reap={} tail={}",
+                t.transport, t.total, t.bind, dt_dispatch, dt_accept, dt_eof, dt_reap, dt_tail
             );
         }
     }
 
     fn random_socket_name(prefix: &str) -> Result<String, IpcError> {
         let mut bytes = [0_u8; 8];
-        getrandom::fill(&mut bytes)
+        termux_binder::fill_random(&mut bytes)
             .map_err(|err| IpcError::Unavailable(format!("CSPRNG failed: {err}")))?;
         let mut name = String::with_capacity(prefix.len() + 16);
         name.push_str(prefix);
@@ -295,6 +309,304 @@ mod android {
         let listener = UnixListener::bind_addr(&addr)
             .map_err(|err| IpcError::Unavailable(format!("abstract socket bind failed: {err}")))?;
         Ok((addr, listener))
+    }
+
+    struct BinderOutRead {
+        bytes: Vec<u8>,
+        accept_us: u128,
+        eof_us: u128,
+    }
+
+    struct SocketPair {
+        in_addr: SocketAddr,
+        in_listener: UnixListener,
+        out_listener: UnixListener,
+    }
+
+    struct BinderRunOutcome {
+        tx_us: u128,
+        out_read: BinderOutRead,
+        in_times: Option<(u128, u128)>,
+    }
+
+    enum BinderAttempt<T> {
+        Done(Result<T, IpcError>),
+        FallbackToCmd,
+    }
+
+    fn classify_binder_err<T>(err: BinderError) -> BinderAttempt<T> {
+        match err {
+            BinderError::Unsupported | BinderError::Unavailable(_) | BinderError::Protocol(_) => {
+                BinderAttempt::FallbackToCmd
+            }
+            BinderError::CommandFailed(msg) => {
+                BinderAttempt::Done(Err(IpcError::CommandFailed(msg)))
+            }
+            BinderError::RemoteException(code) => BinderAttempt::Done(Err(
+                IpcError::CommandFailed(format!("binder remote exception {code}")),
+            )),
+        }
+    }
+
+    fn feed_input_scoped(
+        listener: &UnixListener,
+        payload: &[u8],
+        accepted: &AtomicBool,
+        cancel: &AtomicBool,
+        t0: Instant,
+        deadline: Instant,
+    ) -> Result<(u128, u128), IpcError> {
+        listener.set_nonblocking(true)?;
+        let mut stream = loop {
+            if cancel.load(Ordering::Acquire) {
+                return Err(IpcError::Timeout("stdin feeder cancelled"));
+            }
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    accepted.store(true, Ordering::Release);
+                    if cancel.load(Ordering::Acquire) {
+                        return Err(IpcError::Timeout("stdin feeder cancelled"));
+                    }
+                    break stream;
+                }
+                Err(err) if err.kind() == ErrorKind::Interrupted => {}
+                Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        return Err(IpcError::Timeout(
+                            "termux-api stdin socket accept timed out",
+                        ));
+                    }
+                    let _ = termux_binder::poll_fds(
+                        Some((listener.as_fd(), PollEvents::IN)),
+                        None,
+                        rem,
+                    )?;
+                }
+                Err(err) => return Err(IpcError::Io(err)),
+            }
+        };
+        let t_in_accept = t0.elapsed().as_micros();
+        stream.set_nonblocking(true)?;
+        let mut written = 0_usize;
+        while written < payload.len() {
+            if cancel.load(Ordering::Acquire) {
+                return Err(IpcError::Timeout("stdin feeder cancelled"));
+            }
+            match stream.write(&payload[written..]) {
+                Ok(0) => break,
+                Ok(n) => written += n,
+                Err(err) if err.kind() == ErrorKind::Interrupted => {}
+                Err(err) if err.kind() == ErrorKind::BrokenPipe => break,
+                Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        return Err(IpcError::Timeout("termux-api stdin socket write timed out"));
+                    }
+                    let _ = termux_binder::poll_fds(
+                        Some((stream.as_fd(), PollEvents::OUT)),
+                        None,
+                        rem,
+                    )?;
+                }
+                Err(err) => return Err(IpcError::Io(err)),
+            }
+        }
+        let _ = stream.shutdown(Shutdown::Write);
+        let t_in_write = t0.elapsed().as_micros();
+        Ok((t_in_accept, t_in_write))
+    }
+
+    fn accept_and_read_out(
+        listener: &UnixListener,
+        max_bytes: usize,
+        t0: Instant,
+        deadline: Instant,
+    ) -> Result<BinderOutRead, IpcError> {
+        listener.set_nonblocking(true)?;
+        let mut stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(err) if err.kind() == ErrorKind::Interrupted => {}
+                Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        return Err(IpcError::Timeout(
+                            "termux-api abstract socket accept timed out",
+                        ));
+                    }
+                    let _ = termux_binder::poll_fds(
+                        Some((listener.as_fd(), PollEvents::IN)),
+                        None,
+                        rem,
+                    )?;
+                }
+                Err(err) => return Err(IpcError::Io(err)),
+            }
+        };
+        let accept_us = t0.elapsed().as_micros();
+        stream.set_nonblocking(true)?;
+        let mut bytes = Vec::with_capacity(256);
+        let mut chunk = [0_u8; 8192];
+        loop {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let new_len = bytes.len() + n;
+                    if new_len > max_bytes {
+                        return Err(IpcError::PayloadTooLarge {
+                            size: new_len,
+                            limit: max_bytes,
+                        });
+                    }
+                    bytes.extend_from_slice(&chunk[..n]);
+                }
+                Err(err) if err.kind() == ErrorKind::Interrupted => {}
+                Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        return Err(IpcError::Timeout("termux-api output read timed out"));
+                    }
+                    let _ =
+                        termux_binder::poll_fds(Some((stream.as_fd(), PollEvents::IN)), None, rem)?;
+                }
+                Err(err) => return Err(IpcError::Io(err)),
+            }
+        }
+        let eof_us = t0.elapsed().as_micros();
+        Ok(BinderOutRead {
+            bytes,
+            accept_us,
+            eof_us,
+        })
+    }
+
+    fn run_binder_with_input(
+        shell_args: &[String],
+        sockets: &SocketPair,
+        payload: &[u8],
+        max_bytes: usize,
+        t0: Instant,
+        deadline: Instant,
+    ) -> BinderAttempt<BinderRunOutcome> {
+        let accepted = AtomicBool::new(false);
+        let cancel = AtomicBool::new(false);
+        thread::scope(|scope| {
+            let feeder = scope.spawn(|| {
+                feed_input_scoped(
+                    &sockets.in_listener,
+                    payload,
+                    &accepted,
+                    &cancel,
+                    t0,
+                    deadline,
+                )
+            });
+            if let Err(err) = termux_binder::shell_activity(shell_args) {
+                if !accepted.load(Ordering::Acquire) {
+                    wake_listener(&sockets.in_addr, &cancel);
+                }
+                let _ = feeder.join();
+                return classify_binder_err(err);
+            }
+            let tx_us = t0.elapsed().as_micros();
+            let out_read_res = accept_and_read_out(&sockets.out_listener, max_bytes, t0, deadline);
+            if !accepted.load(Ordering::Acquire) {
+                wake_listener(&sockets.in_addr, &cancel);
+            }
+            let feeder_res = match feeder.join() {
+                Ok(res) => res,
+                Err(_) => Err(IpcError::Unavailable(
+                    "stdin feeder thread panicked".to_owned(),
+                )),
+            };
+            match (out_read_res, feeder_res) {
+                (Ok(out_read), Ok(in_timings)) => BinderAttempt::Done(Ok(BinderRunOutcome {
+                    tx_us,
+                    out_read,
+                    in_times: Some(in_timings),
+                })),
+                (Err(err), _) | (_, Err(err)) => BinderAttempt::Done(Err(err)),
+            }
+        })
+    }
+
+    fn try_invoke_api_binder(req: &ApiRequest) -> BinderAttempt<Vec<u8>> {
+        let profile = profiling_enabled();
+        let t0 = Instant::now();
+        let deadline = t0 + req.timeout;
+
+        let (in_name, out_name) = match (
+            random_socket_name("tapi_in_"),
+            random_socket_name("tapi_out_"),
+        ) {
+            (Ok(i), Ok(o)) => (i, o),
+            (Err(e), _) | (_, Err(e)) => return BinderAttempt::Done(Err(e)),
+        };
+        let ((in_addr, in_listener), (_, out_listener)) =
+            match (bind_abstract(&in_name), bind_abstract(&out_name)) {
+                (Ok(i), Ok(o)) => (i, o),
+                (Err(e), _) | (_, Err(e)) => return BinderAttempt::Done(Err(e)),
+            };
+        let sockets = SocketPair {
+            in_addr,
+            in_listener,
+            out_listener,
+        };
+        let t_bind = t0.elapsed().as_micros();
+        let full_args = build_broadcast_args(req, &in_name, &out_name);
+
+        let outcome = if let Some(payload) = req.stdin_payload.as_deref() {
+            match run_binder_with_input(
+                &full_args[1..],
+                &sockets,
+                payload,
+                req.max_output_bytes,
+                t0,
+                deadline,
+            ) {
+                BinderAttempt::Done(Ok(res)) => res,
+                BinderAttempt::Done(Err(err)) => return BinderAttempt::Done(Err(err)),
+                BinderAttempt::FallbackToCmd => return BinderAttempt::FallbackToCmd,
+            }
+        } else {
+            if let Err(err) = termux_binder::shell_activity(&full_args[1..]) {
+                return classify_binder_err(err);
+            }
+            let tx_us = t0.elapsed().as_micros();
+            let out_read = match accept_and_read_out(
+                &sockets.out_listener,
+                req.max_output_bytes,
+                t0,
+                deadline,
+            ) {
+                Ok(r) => r,
+                Err(err) => return BinderAttempt::Done(Err(err)),
+            };
+            BinderRunOutcome {
+                tx_us,
+                out_read,
+                in_times: None,
+            }
+        };
+        drop(sockets);
+
+        if profile {
+            emit_invoke_profile(
+                &req.method,
+                &InvokeTimings {
+                    transport: "binder",
+                    bind: t_bind,
+                    dispatch: outcome.tx_us,
+                    out_accept: outcome.out_read.accept_us,
+                    out_eof: outcome.out_read.eof_us,
+                    reap: outcome.out_read.eof_us,
+                    total: t0.elapsed().as_micros(),
+                    in_times: outcome.in_times,
+                },
+            );
+        }
+        BinderAttempt::Done(Ok(outcome.out_read.bytes))
     }
 
     fn wake_listener(addr: &SocketAddr, flag: &AtomicBool) {
@@ -523,7 +835,7 @@ mod android {
         Ok(buf)
     }
 
-    pub fn invoke_api(req: &ApiRequest) -> Result<Vec<u8>, IpcError> {
+    fn invoke_api_cmd(req: &ApiRequest) -> Result<Vec<u8>, IpcError> {
         let profile = profiling_enabled();
         let t0 = Instant::now();
         let deadline = t0 + req.timeout;
@@ -533,7 +845,6 @@ mod android {
         let (out_addr, out_listener) = bind_abstract(&out_name)?;
         let t_bind = t0.elapsed().as_micros();
 
-        // Spawn /system/bin/cmd immediately while both abstract listeners sit in kernel backlog.
         let args = build_broadcast_args(req, &in_name, &out_name);
         let child = Command::new(ANDROID_CMD_BIN)
             .args(&args)
@@ -587,7 +898,6 @@ mod android {
             reap_child_on_exit: true,
         };
 
-        // Main thread blocks directly in kernel accept(2) — zero channel hops.
         let (stream, _) = out_listener.accept()?;
         if out_cancel.load(Ordering::Acquire) {
             return Err(watchdog.classify_cancel());
@@ -617,8 +927,9 @@ mod android {
             emit_invoke_profile(
                 &req.method,
                 &InvokeTimings {
+                    transport: "cmd",
                     bind: t_bind,
-                    spawn: t_spawn,
+                    dispatch: t_spawn,
                     out_accept: t_out_accept,
                     out_eof: t_out_eof,
                     reap: t_reap,
@@ -630,7 +941,16 @@ mod android {
         Ok(buf)
     }
 
-    pub fn run_cmd_only(args: &[String], timeout: Duration) -> Result<(), IpcError> {
+    pub fn invoke_api(req: &ApiRequest) -> Result<Vec<u8>, IpcError> {
+        if binder_enabled()
+            && let BinderAttempt::Done(res) = try_invoke_api_binder(req)
+        {
+            return res;
+        }
+        invoke_api_cmd(req)
+    }
+
+    fn run_cmd_only(args: &[String], timeout: Duration) -> Result<(), IpcError> {
         let profile = profiling_enabled();
         let t0 = Instant::now();
         let mut child = Command::new(ANDROID_CMD_BIN)
@@ -645,7 +965,6 @@ mod android {
         let child_pid = child.id();
         let t_spawn = t0.elapsed().as_micros();
 
-        // Main thread blocks directly in waitpid(2); lightweight condvar timer handles deadline.
         let done = Arc::new((Mutex::new((false, false)), Condvar::new()));
         let done_bg = Arc::clone(&done);
         let timer = thread::spawn(move || {
@@ -683,7 +1002,9 @@ mod android {
         if profile {
             let sub = args.get(1).map_or("cmd", String::as_str);
             let dt_wait = t_total.saturating_sub(t_spawn);
-            eprintln!("[profile] cmd={sub} total={t_total}us | spawn={t_spawn} wait={dt_wait}");
+            eprintln!(
+                "[profile] transport=cmd cmd={sub} total={t_total}us | spawn={t_spawn} wait={dt_wait}"
+            );
         }
         if timed_out {
             return Err(IpcError::Timeout("cmd subprocess timed out"));
@@ -697,13 +1018,55 @@ mod android {
         }
     }
 
+    fn try_binder_activity_cmd(args: &[String]) -> BinderAttempt<()> {
+        let profile = profiling_enabled();
+        let t0 = Instant::now();
+        match termux_binder::shell_activity(&args[1..]) {
+            Ok(()) => {
+                if profile {
+                    let sub = args.get(1).map_or("activity", String::as_str);
+                    let dt = t0.elapsed().as_micros();
+                    eprintln!("[profile] transport=binder cmd={sub} total={dt}us");
+                }
+                BinderAttempt::Done(Ok(()))
+            }
+            Err(
+                BinderError::Unsupported | BinderError::Unavailable(_) | BinderError::Protocol(_),
+            ) => BinderAttempt::FallbackToCmd,
+            Err(BinderError::CommandFailed(msg)) => {
+                BinderAttempt::Done(Err(IpcError::CommandFailed(msg)))
+            }
+            Err(BinderError::RemoteException(code)) => BinderAttempt::Done(Err(
+                IpcError::CommandFailed(format!("binder remote exception {code}")),
+            )),
+        }
+    }
+
     pub fn start_service(action: &str, timeout: Duration) -> Result<(), IpcError> {
         let uid = resolve_user_id();
         let args = build_service_args(action, &uid);
+
+        if binder_enabled() {
+            match try_binder_activity_cmd(&args) {
+                BinderAttempt::Done(Ok(())) => return Ok(()),
+                BinderAttempt::Done(Err(IpcError::CommandFailed(_))) => {
+                    let fg_args = build_service_args_with_subcommand(
+                        "start-foreground-service",
+                        action,
+                        &uid,
+                    );
+                    if let BinderAttempt::Done(res) = try_binder_activity_cmd(&fg_args) {
+                        return res;
+                    }
+                }
+                BinderAttempt::Done(Err(err)) => return Err(err),
+                BinderAttempt::FallbackToCmd => {}
+            }
+        }
+
         match run_cmd_only(&args, timeout) {
             Ok(()) => Ok(()),
             Err(IpcError::CommandFailed(_)) => {
-                // Android 16/17 background restriction fallback before stock `am`.
                 let fg_args =
                     build_service_args_with_subcommand("start-foreground-service", action, &uid);
                 run_cmd_only(&fg_args, timeout)
@@ -718,14 +1081,20 @@ mod android {
         timeout: Duration,
     ) -> Result<(), IpcError> {
         let args = build_view_args(url, component, &resolve_user_id());
+        if binder_enabled()
+            && let BinderAttempt::Done(res) = try_binder_activity_cmd(&args)
+        {
+            return res;
+        }
         run_cmd_only(&args, timeout)
     }
 }
 
-/// Invokes a `Termux:API` receiver method over abstract Unix sockets + `/system/bin/cmd`.
+/// Invokes a `Termux:API` receiver method over abstract Unix sockets + `/dev/binder`
+/// (with automatic `/system/bin/cmd` fallback).
 ///
 /// # Errors
-/// Returns an [`IpcError`] on non-Android platforms, spawn failure, timeout, or oversize output.
+/// Returns an [`IpcError`] on non-Android platforms, transport failure, timeout, or oversize output.
 pub fn invoke_api(req: &ApiRequest) -> Result<Vec<u8>, IpcError> {
     #[cfg(target_os = "android")]
     {
@@ -740,10 +1109,10 @@ pub fn invoke_api(req: &ApiRequest) -> Result<Vec<u8>, IpcError> {
     }
 }
 
-/// Starts `TermuxService` directly via `/system/bin/cmd activity start-service`.
+/// Starts `TermuxService` directly via `/dev/binder` (falling back to `/system/bin/cmd`).
 ///
 /// # Errors
-/// Returns an [`IpcError`] on non-Android platforms, spawn failure, or non-zero exit status.
+/// Returns an [`IpcError`] on non-Android platforms, transport failure, or non-zero exit status.
 pub fn start_service(action: &str, timeout: Duration) -> Result<(), IpcError> {
     #[cfg(target_os = "android")]
     {
@@ -758,10 +1127,10 @@ pub fn start_service(action: &str, timeout: Duration) -> Result<(), IpcError> {
     }
 }
 
-/// Opens a URL via `/system/bin/cmd activity start -a android.intent.action.VIEW`.
+/// Opens a URL via `android.intent.action.VIEW` over `/dev/binder` (falling back to `/system/bin/cmd`).
 ///
 /// # Errors
-/// Returns an [`IpcError`] on non-Android platforms, spawn failure, or non-zero exit status.
+/// Returns an [`IpcError`] on non-Android platforms, transport failure, or non-zero exit status.
 pub fn start_view(url: &str, component: Option<&str>, timeout: Duration) -> Result<(), IpcError> {
     #[cfg(target_os = "android")]
     {

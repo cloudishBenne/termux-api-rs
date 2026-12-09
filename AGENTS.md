@@ -2,7 +2,7 @@
 
 ## Hard Invariants
 
-- **Pure Safe Rust:** `#![forbid(unsafe_code)]`, Edition 2024, `clippy::pedantic -D warnings`.
+- **Encapsulated Safety Boundary:** `termux-ipc`, `termux-api-rs`, and `xtask` enforce `unsafe_code = "forbid"` (Edition 2024, `clippy::pedantic -D warnings`). Low-level `aarch64-linux-android` `svc #0` syscalls and `/dev/binder` ioctls are strictly isolated inside `crates/termux-binder` (`unsafe_code = "deny"`, `undocumented_unsafe_blocks = "deny"`, `0` external crates, `0` C/NDK library dependencies).
 - **Minimal Dependencies:** Avoid unnecessary crates; check `cargo xtask deps-check` after any change.
 - **Public Repo Boundary:** Never commit private hostnames, IPs, tokens, or personal paths.
 - **No Shell Interpolation:** Always pass arguments to `/system/bin/cmd` and fallback binaries via `argv`.

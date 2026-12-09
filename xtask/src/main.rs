@@ -8,6 +8,7 @@ use std::process::{Command, ExitCode};
 use tooling::{DeployDest, DeployTarget};
 
 const RELEASE_PACKAGES: &[&str] = &["termux-api-rs"];
+const ANDROID_CLIPPY_PACKAGES: &[&str] = &["termux-binder", "termux-ipc", "termux-api-rs"];
 
 fn run(mut command: Command) -> Result<(), String> {
     let display = format!("{command:?}");
@@ -220,9 +221,8 @@ fn main() -> ExitCode {
     let mut args = env::args().skip(1);
     let result = match args.next().as_deref() {
         Some("check") if args.next().is_none() => check(),
-        Some("android-clippy") if args.next().is_none() => {
-            repository_root().and_then(|root| tooling::android_clippy(&root, RELEASE_PACKAGES))
-        }
+        Some("android-clippy") if args.next().is_none() => repository_root()
+            .and_then(|root| tooling::android_clippy(&root, ANDROID_CLIPPY_PACKAGES)),
         Some("android-build") if args.next().is_none() => repository_root()
             .and_then(|root| tooling::android_build(&root, RELEASE_PACKAGES).map(|_| ())),
         Some("deploy") => repository_root().and_then(|root| {

@@ -230,6 +230,63 @@ impl BinderClient {
         }
     }
 
+    /// Reads the primary clipboard text directly from `android.content.IClipboard`.
+    ///
+    /// # Errors
+    /// Returns [`BinderError`] on Binder error, remote exception, or non-plain-text clip.
+    pub fn get_primary_clip_text(
+        &self,
+        clipboard: ServiceHandle,
+        package: &str,
+        user_id: i32,
+    ) -> Result<Option<String>, BinderError> {
+        #[cfg(all(
+            target_arch = "aarch64",
+            any(target_os = "android", target_os = "linux")
+        ))]
+        {
+            self.inner
+                .get_primary_clip_text(clipboard, package, user_id)
+        }
+        #[cfg(not(all(
+            target_arch = "aarch64",
+            any(target_os = "android", target_os = "linux")
+        )))]
+        {
+            let _ = (clipboard, package, user_id);
+            Err(BinderError::Unsupported)
+        }
+    }
+
+    /// Sets the primary clipboard text directly via `android.content.IClipboard::setPrimaryClip`.
+    ///
+    /// # Errors
+    /// Returns [`BinderError`] on Binder error or remote exception.
+    pub fn set_primary_clip_text(
+        &self,
+        clipboard: ServiceHandle,
+        text: &str,
+        package: &str,
+        user_id: i32,
+    ) -> Result<(), BinderError> {
+        #[cfg(all(
+            target_arch = "aarch64",
+            any(target_os = "android", target_os = "linux")
+        ))]
+        {
+            self.inner
+                .set_primary_clip_text(clipboard, text, package, user_id)
+        }
+        #[cfg(not(all(
+            target_arch = "aarch64",
+            any(target_os = "android", target_os = "linux")
+        )))]
+        {
+            let _ = (clipboard, text, package, user_id);
+            Err(BinderError::Unsupported)
+        }
+    }
+
     /// Releases a previously acquired [`ServiceHandle`] (`BC_RELEASE` + `BC_DECREFS`).
     pub fn release_handle(&self, handle: ServiceHandle) {
         #[cfg(all(
@@ -313,7 +370,7 @@ pub fn fill_random(buf: &mut [u8]) -> Result<(), BinderError> {
 }
 
 /// Executes an `IActivityManager` `SHELL_COMMAND_TRANSACTION` (`0x5f434d44`) using the process-cached
-/// `/dev/binder` handle without spawning `/system/bin/cmd`.
+/// `/dev/binder` session without spawning `/system/bin/cmd`.
 ///
 /// # Errors
 /// Returns [`BinderError`] if unsupported, `/dev/binder` cannot be reached, or `system_server`
@@ -342,6 +399,98 @@ pub fn shell_activity_strs(args: &[&str]) -> Result<(), BinderError> {
     )))]
     {
         let _ = args;
+        Err(BinderError::Unsupported)
+    }
+}
+
+/// Reads plain text directly from `android.content.IClipboard::getPrimaryClip` using the
+/// process-cached `/dev/binder` session (zero Java, zero `TermuxApiReceiver`, zero sockets).
+///
+/// # Errors
+/// Returns [`BinderError`] if unsupported, denied, or the clip is not plain text.
+pub fn clipboard_get(package: &str, user_id: i32) -> Result<Option<String>, BinderError> {
+    #[cfg(all(
+        target_arch = "aarch64",
+        any(target_os = "android", target_os = "linux")
+    ))]
+    {
+        sys::clipboard_get_aarch64(package, user_id)
+    }
+    #[cfg(not(all(
+        target_arch = "aarch64",
+        any(target_os = "android", target_os = "linux")
+    )))]
+    {
+        let _ = (package, user_id);
+        Err(BinderError::Unsupported)
+    }
+}
+
+/// Writes plain text directly to `android.content.IClipboard::setPrimaryClip` using the
+/// process-cached `/dev/binder` session (zero Java, zero `TermuxApiReceiver`, zero sockets).
+///
+/// # Errors
+/// Returns [`BinderError`] if unsupported, denied, or Binder reports a remote exception.
+pub fn clipboard_set(text: &str, package: &str, user_id: i32) -> Result<(), BinderError> {
+    #[cfg(all(
+        target_arch = "aarch64",
+        any(target_os = "android", target_os = "linux")
+    ))]
+    {
+        sys::clipboard_set_aarch64(text, package, user_id)
+    }
+    #[cfg(not(all(
+        target_arch = "aarch64",
+        any(target_os = "android", target_os = "linux")
+    )))]
+    {
+        let _ = (text, package, user_id);
+        Err(BinderError::Unsupported)
+    }
+}
+
+/// Acquires a process-bound `PARTIAL_WAKE_LOCK` directly via `android.os.IPowerManager`.
+///
+/// Intended for long-lived processes (such as a Bash loadable builtin, `skiff`, or `clasp`):
+/// Android automatically releases the lock if the owning process exits.
+///
+/// # Errors
+/// Returns [`BinderError`] if unsupported, permission is denied, or Binder fails.
+pub fn wake_lock_acquire(tag: &str, package: &str) -> Result<(), BinderError> {
+    #[cfg(all(
+        target_arch = "aarch64",
+        any(target_os = "android", target_os = "linux")
+    ))]
+    {
+        sys::wake_lock_acquire_aarch64(tag, package)
+    }
+    #[cfg(not(all(
+        target_arch = "aarch64",
+        any(target_os = "android", target_os = "linux")
+    )))]
+    {
+        let _ = (tag, package);
+        Err(BinderError::Unsupported)
+    }
+}
+
+/// Releases the process-bound `PARTIAL_WAKE_LOCK` acquired via [`wake_lock_acquire`].
+///
+/// # Errors
+/// Returns [`BinderError`] if unsupported or Binder fails.
+pub fn wake_lock_release() -> Result<(), BinderError> {
+    #[cfg(all(
+        target_arch = "aarch64",
+        any(target_os = "android", target_os = "linux")
+    ))]
+    {
+        sys::wake_lock_release_aarch64()
+    }
+    #[cfg(not(all(
+        target_arch = "aarch64",
+        any(target_os = "android", target_os = "linux")
+    )))]
+    {
         Err(BinderError::Unsupported)
     }
 }

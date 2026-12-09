@@ -6,16 +6,29 @@ pub const INTERFACE_TX: u32 = 0x5F4E_5446;
 pub const SHELL_COMMAND_TX: u32 = 0x5F43_4D44;
 pub const SYS_PARCEL_HEADER: u32 = 0x5359_5354;
 
+pub const CLIPBOARD_IFACE: &str = "android.content.IClipboard";
+pub const CLIPBOARD_SET_PRIMARY_CLIP_TX: u32 = 1;
+pub const CLIPBOARD_CLEAR_PRIMARY_CLIP_TX: u32 = 3;
+pub const CLIPBOARD_GET_PRIMARY_CLIP_TX: u32 = 4;
+pub const CLIPBOARD_HAS_CLIPBOARD_TEXT_TX: u32 = 9;
+
+pub const POWER_IFACE: &str = "android.os.IPowerManager";
+pub const POWER_ACQUIRE_WAKE_LOCK_TX: u32 = 1;
+pub const POWER_RELEASE_WAKE_LOCK_TX: u32 = 3;
+pub const PARTIAL_WAKE_LOCK: i32 = 1;
+
 pub const BINDER_TYPE_BINDER: u32 = 0x7362_2A85;
 pub const BINDER_TYPE_HANDLE: u32 = 0x7368_2A85;
 pub const BINDER_TYPE_FD: u32 = 0x6664_2A85;
 
 pub const FLAT_BINDER_FLAG_ACCEPTS_FDS: u32 = 0x0100;
 pub const TF_ACCEPT_FDS: u32 = 0x0010;
+pub const BINDER_STABILITY_SYSTEM: i32 = 0x0C;
 
 const FLAT_OBJECT_SIZE: usize = 24;
 const MAX_INLINE_OFFSETS: usize = 8;
 const INLINE_DATA_CAP: usize = 512;
+const BUNDLE_MAGIC: u32 = 0x4C44_4E42; // 'BNDL'
 
 /// Compact Android Binder parcel buffer with 512-byte inline stack storage
 /// (zero heap allocations on the common IPC hot path) and inline object offset tracking.
@@ -110,6 +123,30 @@ impl ParcelBuf {
         self.push_bytes(&value.to_le_bytes());
     }
 
+    pub fn write_i64(&mut self, value: i64) {
+        self.push_bytes(&value.to_le_bytes());
+    }
+
+    pub fn write_null_string(&mut self) {
+        self.write_i32(-1);
+    }
+
+    /// Encodes a NUL-terminated `UTF-8` `String8` padded to a 4-byte boundary.
+    ///
+    /// # Errors
+    /// Returns an error if the byte length overflows `i32::MAX`.
+    pub fn write_string8(&mut self, value: &str) -> Result<(), &'static str> {
+        let bytes = value.as_bytes();
+        let len_i32 = i32::try_from(bytes.len()).map_err(|_| "UTF-8 string too long")?;
+        self.write_i32(len_i32);
+        self.push_bytes(bytes);
+        self.push_byte(0);
+        while (self.len() & 3) != 0 {
+            self.push_byte(0);
+        }
+        Ok(())
+    }
+
     /// Encodes a NUL-terminated `UTF-16LE` `String16` padded to a 4-byte boundary.
     ///
     /// Uses a single-pass fast path for ASCII strings (nearly all Android intents/flags).
@@ -192,6 +229,29 @@ impl ParcelBuf {
         Ok(())
     }
 
+    /// Appends a live local `flat_binder_object` (`BINDER_TYPE_BINDER`) with explicit stability
+    /// level (e.g., [`BINDER_STABILITY_SYSTEM`]) and records its parcel offset.
+    ///
+    /// # Errors
+    /// Returns an error if `token` is zero or the inline offset table is full.
+    pub fn write_local_binder(&mut self, token: u64, stability: i32) -> Result<(), &'static str> {
+        if token == 0 {
+            return Err("local binder token must be non-zero");
+        }
+        if self.offsets_len >= self.offsets.len() {
+            return Err("parcel object offset capacity exceeded");
+        }
+        let off = u64::try_from(self.len()).map_err(|_| "parcel data size overflow")?;
+        self.offsets[self.offsets_len] = off;
+        self.offsets_len += 1;
+        self.write_u32(BINDER_TYPE_BINDER);
+        self.write_u32(0x7F | FLAT_BINDER_FLAG_ACCEPTS_FDS);
+        self.push_bytes(&token.to_le_bytes());
+        self.push_bytes(&token.to_le_bytes());
+        self.write_i32(stability);
+        Ok(())
+    }
+
     /// Appends a null `flat_binder_object` with trailing `UNDECLARED` stability word.
     pub fn write_null_binder(&mut self) {
         self.write_u32(BINDER_TYPE_BINDER);
@@ -200,6 +260,262 @@ impl ParcelBuf {
         self.push_bytes(&0_u64.to_le_bytes());
         self.write_i32(0);
     }
+}
+
+/// Safe bounds-checked reader for Android Binder reply parcels.
+struct ParcelReader<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> ParcelReader<'a> {
+    const fn new(buf: &'a [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+
+    fn read_bytes(&mut self, len: usize) -> Result<&'a [u8], &'static str> {
+        let end = self
+            .pos
+            .checked_add(len)
+            .ok_or("parcel read offset overflow")?;
+        let slice = self
+            .buf
+            .get(self.pos..end)
+            .ok_or("truncated binder reply parcel")?;
+        self.pos = end;
+        Ok(slice)
+    }
+
+    fn read_i32(&mut self) -> Result<i32, &'static str> {
+        let b = self.read_bytes(4)?;
+        Ok(i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    fn read_u32(&mut self) -> Result<u32, &'static str> {
+        let b = self.read_bytes(4)?;
+        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    fn read_i64(&mut self) -> Result<i64, &'static str> {
+        let b = self.read_bytes(8)?;
+        Ok(i64::from_le_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]))
+    }
+
+    fn read_string8(&mut self) -> Result<Option<&'a str>, &'static str> {
+        let raw_len = self.read_i32()?;
+        if raw_len == -1 {
+            return Ok(None);
+        }
+        let byte_len = usize::try_from(raw_len).map_err(|_| "negative String8 length")?;
+        let padded = byte_len
+            .checked_add(1)
+            .and_then(|n| n.checked_add(3))
+            .map(|n| n & !3)
+            .ok_or("String8 length overflow")?;
+        let raw = self.read_bytes(padded)?;
+        let text = std::str::from_utf8(&raw[..byte_len]).map_err(|_| "non-UTF-8 String8")?;
+        Ok(Some(text))
+    }
+
+    fn skip_string16(&mut self) -> Result<(), &'static str> {
+        let raw_len = self.read_i32()?;
+        if raw_len == -1 {
+            return Ok(());
+        }
+        let units = usize::try_from(raw_len).map_err(|_| "negative String16 length")?;
+        let padded = units
+            .checked_add(1)
+            .and_then(|n| n.checked_mul(2))
+            .and_then(|n| n.checked_add(3))
+            .map(|n| n & !3)
+            .ok_or("String16 length overflow")?;
+        let _ = self.read_bytes(padded)?;
+        Ok(())
+    }
+
+    fn skip_bundle(&mut self) -> Result<(), &'static str> {
+        let raw_len = self.read_i32()?;
+        if raw_len == -1 || raw_len == 0 {
+            return Ok(());
+        }
+        if raw_len < 0 {
+            return Err("invalid BaseBundle length");
+        }
+        let magic = self.read_u32()?;
+        if magic != BUNDLE_MAGIC {
+            return Err("unexpected BaseBundle magic");
+        }
+        let payload_len = usize::try_from(raw_len).map_err(|_| "bundle len overflow")?;
+        let _ = self.read_bytes(payload_len)?;
+        // Android 17 BaseBundle::writeToParcelInner appends a 4-byte boolean after non-empty payloads.
+        let trailing_flag = self.read_i32()?;
+        if trailing_flag != 0 && trailing_flag != 1 {
+            return Err("unexpected BaseBundle trailing flag");
+        }
+        Ok(())
+    }
+}
+
+/// Builds an `IClipboard::getPrimaryClip(pkg, null, userId, 0)` request parcel.
+///
+/// # Errors
+/// Returns an error if `package` cannot be encoded as `String16`.
+pub fn build_get_primary_clip_parcel(
+    package: &str,
+    user_id: i32,
+) -> Result<ParcelBuf, &'static str> {
+    let mut p = ParcelBuf::new();
+    p.write_interface_token(CLIPBOARD_IFACE)?;
+    p.write_string16(package)?;
+    p.write_null_string();
+    p.write_i32(user_id);
+    p.write_i32(0); // deviceId = Context.DEVICE_ID_DEFAULT
+    Ok(p)
+}
+
+/// Builds an `IClipboard::setPrimaryClip(ClipData, pkg, null, userId, 0)` request parcel
+/// matching Android 17's `ClipDescription` + `ClipData` wire layout.
+///
+/// # Errors
+/// Returns an error if `text` or `package` exceeds parcel string limits.
+pub fn build_set_primary_clip_parcel(
+    text: &str,
+    package: &str,
+    user_id: i32,
+) -> Result<ParcelBuf, &'static str> {
+    let mut p = ParcelBuf::new();
+    p.write_interface_token(CLIPBOARD_IFACE)?;
+    p.write_i32(1); // ClipData non-null
+    // ClipDescription
+    p.write_i32(1); // CharSequence kind = String8
+    p.write_string8("text")?;
+    p.write_i32(1); // mMimeTypes.length = 1
+    p.write_string16("text/plain")?;
+    p.write_i32(-1); // mExtras = null PersistableBundle
+    p.write_i64(0); // mTimeStamp
+    p.write_i32(0); // mIsStyledText = false
+    p.write_i32(1); // mClassificationStatus = CLASSIFICATION_NOT_COMPLETE
+    p.write_i32(0); // mEntityConfidence = empty Bundle
+    // ClipData
+    p.write_i32(0); // mIcon = null Bitmap
+    p.write_i32(1); // mItems.size() = 1
+    // ClipData.Item[0]
+    p.write_i32(1); // mText CharSequence kind = String8
+    p.write_string8(text)?;
+    p.write_null_string(); // mHtmlText = null
+    p.write_i32(0); // mIntent = null
+    p.write_i32(0); // mIntentSender = null
+    p.write_i32(0); // mUri = null
+    p.write_i32(0); // mTextLinks = null
+    p.write_i32(0); // mTokenVerificationEnabled = false
+    p.write_i32(-10_000); // mCallingUserId = USER_NULL
+    p.write_null_string(); // mCallingPackageName = null
+    // Trailing IClipboard::setPrimaryClip parameters
+    p.write_string16(package)?;
+    p.write_null_string(); // attributionTag = null
+    p.write_i32(user_id);
+    p.write_i32(0); // deviceId = DEVICE_ID_DEFAULT
+    Ok(p)
+}
+
+/// Decodes the plain-text payload of `Item[0]` from an `IClipboard::getPrimaryClip` reply parcel.
+///
+/// Fails closed with `Err(...)` on non-zero Binder exception codes, non-text/styled `CharSequence`
+/// kinds, bitmap icons, or unsupported classification tails so callers can transparently fall back.
+///
+/// # Errors
+/// Returns an error if the reply indicates a remote exception or an unsupported `ClipData` layout.
+pub fn decode_clip_data_text(buf: &[u8]) -> Result<Option<String>, &'static str> {
+    let mut r = ParcelReader::new(buf);
+    let exc = r.read_i32()?;
+    if exc != 0 {
+        return Err("IClipboard returned remote exception");
+    }
+    let present = r.read_i32()?;
+    if present == 0 {
+        return Ok(None);
+    }
+    if present != 1 {
+        return Err("unexpected ClipData presence flag");
+    }
+    // ClipDescription.mLabel (CharSequence)
+    let label_kind = r.read_i32()?;
+    if label_kind != 1 {
+        return Err("unsupported ClipDescription label CharSequence kind");
+    }
+    let _ = r.read_string8()?;
+    // ClipDescription.mMimeTypes (String16[])
+    let mime_count = r.read_i32()?;
+    if !(-1..=1024).contains(&mime_count) {
+        return Err("invalid ClipDescription MIME count");
+    }
+    for _ in 0..mime_count.max(0) {
+        r.skip_string16()?;
+    }
+    // ClipDescription.mExtras (PersistableBundle)
+    r.skip_bundle()?;
+    let _timestamp = r.read_i64()?;
+    let _is_styled = r.read_i32()?;
+    let classification_status = r.read_i32()?;
+    if !(1..=3).contains(&classification_status) {
+        return Err("unsupported ClipDescription classification status");
+    }
+    // ClipDescription.mEntityConfidence (Bundle)
+    r.skip_bundle()?;
+    // ClipData.mIcon, mItems.size()
+    let has_icon = r.read_i32()?;
+    if has_icon != 0 {
+        return Err("ClipData contains bitmap icon");
+    }
+    let item_count = r.read_i32()?;
+    if item_count <= 0 {
+        return Ok(None);
+    }
+    // ClipData.Item[0].mText (CharSequence)
+    let text_kind = r.read_i32()?;
+    if text_kind != 1 {
+        return Err("unsupported ClipData item CharSequence kind");
+    }
+    match r.read_string8()? {
+        Some(text) => Ok(Some(text.to_owned())),
+        None => Err("ClipData item has null mText"),
+    }
+}
+
+/// Builds an `IPowerManager::acquireWakeLock(...)` request parcel for a `PARTIAL_WAKE_LOCK`.
+///
+/// # Errors
+/// Returns an error if `token` is zero or `tag`/`package` fail to encode.
+pub fn build_acquire_wake_lock_parcel(
+    token: u64,
+    tag: &str,
+    package: &str,
+) -> Result<ParcelBuf, &'static str> {
+    let mut p = ParcelBuf::new();
+    p.write_interface_token(POWER_IFACE)?;
+    p.write_local_binder(token, BINDER_STABILITY_SYSTEM)?;
+    p.write_i32(PARTIAL_WAKE_LOCK);
+    p.write_string16(tag)?;
+    p.write_string16(package)?;
+    p.write_i32(0); // WorkSource = null
+    p.write_null_string(); // historyTag = null
+    p.write_i32(-1); // displayId = INVALID_DISPLAY
+    p.write_null_binder(); // IWakeLockCallback = null
+    Ok(p)
+}
+
+/// Builds an `IPowerManager::releaseWakeLock(token, 0)` request parcel.
+///
+/// # Errors
+/// Returns an error if `token` is zero.
+pub fn build_release_wake_lock_parcel(token: u64) -> Result<ParcelBuf, &'static str> {
+    let mut p = ParcelBuf::new();
+    p.write_interface_token(POWER_IFACE)?;
+    p.write_local_binder(token, BINDER_STABILITY_SYSTEM)?;
+    p.write_i32(0); // flags = 0
+    Ok(p)
 }
 
 /// Decodes a `UTF-16LE` `String16` from the beginning of a Binder reply parcel.
@@ -282,7 +598,9 @@ pub fn classify_shell_output(raw: &[u8]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        BINDER_TYPE_FD, BINDER_TYPE_HANDLE, ParcelBuf, SYS_PARCEL_HEADER, classify_shell_output,
+        BINDER_TYPE_BINDER, BINDER_TYPE_FD, BINDER_TYPE_HANDLE, BUNDLE_MAGIC, ParcelBuf,
+        SYS_PARCEL_HEADER, build_acquire_wake_lock_parcel, build_release_wake_lock_parcel,
+        build_set_primary_clip_parcel, classify_shell_output, decode_clip_data_text,
         decode_string16, extract_handles,
     };
 
@@ -320,6 +638,72 @@ mod tests {
         big.write_string16(&long).expect("write_string16 spill");
         assert!(big.heap.is_some());
         assert_eq!(decode_string16(big.data()).as_deref(), Ok(long.as_str()));
+    }
+
+    #[test]
+    fn clip_data_decoder_handles_empty_plain_utf8_and_extras_bundle() {
+        // Empty clipboard (exc=0, present=0)
+        let mut empty = ParcelBuf::new();
+        empty.write_i32(0);
+        empty.write_i32(0);
+        assert_eq!(decode_clip_data_text(empty.data()), Ok(None));
+
+        // Synthetic reply with BOTH non-empty PersistableBundle mExtras AND non-empty
+        // TextClassifier mEntityConfidence Bundle (Android 17 trailing BaseBundle boolean)
+        let mut rep = ParcelBuf::new();
+        rep.write_i32(0); // NoException
+        rep.write_i32(1); // ClipData present
+        rep.write_i32(1); // label kind = String8
+        rep.write_string8("label").expect("label");
+        rep.write_i32(1); // 1 mime type
+        rep.write_string16("text/plain").expect("mime");
+        rep.write_i32(8); // mExtras payload len = 8 bytes
+        rep.write_u32(BUNDLE_MAGIC);
+        rep.write_i64(0x1122_3344_5566_7788);
+        rep.write_i32(0); // BaseBundle trailing flag
+        rep.write_i64(1_700_000_000_000); // timestamp
+        rep.write_i32(0); // isStyledText
+        rep.write_i32(3); // classificationStatus = CLASSIFICATION_COMPLETE
+        rep.write_i32(8); // mEntityConfidence payload len = 8 bytes
+        rep.write_u32(BUNDLE_MAGIC);
+        rep.write_i64(0x3F80_0000_0000_0001);
+        rep.write_i32(0); // BaseBundle trailing flag
+        rep.write_i32(0); // mIcon = null
+        rep.write_i32(1); // mItems.size() = 1
+        rep.write_i32(1); // mText kind = String8
+        rep.write_string8("direct-clip 🔥\nline2").expect("text");
+        assert_eq!(
+            decode_clip_data_text(rep.data()),
+            Ok(Some("direct-clip 🔥\nline2".to_owned()))
+        );
+
+        // Remote exception fails closed
+        let mut exc = ParcelBuf::new();
+        exc.write_i32(-1);
+        assert!(decode_clip_data_text(exc.data()).is_err());
+
+        // Set parcel builds cleanly on stack for normal payloads
+        let set_p = build_set_primary_clip_parcel("ABC", "com.termux", 0).expect("set parcel");
+        assert!(set_p.heap.is_none());
+    }
+
+    #[test]
+    fn wake_lock_parcels_track_local_binder_offset() {
+        let acq = build_acquire_wake_lock_parcel(0x1234, "termux:wake", "com.termux")
+            .expect("acquire parcel");
+        assert_eq!(acq.offsets().len(), 1);
+        let off = usize::try_from(acq.offsets()[0]).expect("offset");
+        let obj_type = u32::from_le_bytes([
+            acq.data()[off],
+            acq.data()[off + 1],
+            acq.data()[off + 2],
+            acq.data()[off + 3],
+        ]);
+        assert_eq!(obj_type, BINDER_TYPE_BINDER);
+
+        let rel = build_release_wake_lock_parcel(0x1234).expect("release parcel");
+        assert_eq!(rel.offsets().len(), 1);
+        assert!(build_release_wake_lock_parcel(0).is_err());
     }
 
     #[test]

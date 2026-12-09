@@ -8,6 +8,7 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+termux-binder = { path = "../termux-binder" }
 termux-ipc = { path = "../termux-ipc" }
 
 [lints]

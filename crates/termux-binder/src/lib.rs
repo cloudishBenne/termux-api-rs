@@ -1,14 +1,15 @@
 //! Zero-dependency pure-Rust Android `/dev/binder` client and Linux syscall primitives.
 //!
-//! On `aarch64` Linux/Android targets (including static `aarch64-unknown-linux-musl` binaries
+//! On `aarch64` and `x86_64` Linux/Android targets (including static `musl` binaries
 //! with zero `linker64` / `LD_PRELOAD` overhead), talks directly to `/dev/binder` via inline
-//! `svc #0` syscalls (`0` external crates, `0` `libc`, `0` `libbinder_ndk.so`, `0` Termux deps).
+//! syscalls (`svc #0` on `aarch64`, `syscall` on `x86_64`; `0` external crates, `0` `libc`,
+//! `0` `libbinder_ndk.so`, `0` Termux deps).
 
 #[forbid(unsafe_code)]
 pub mod parcel;
 
 #[cfg(all(
-    target_arch = "aarch64",
+    any(target_arch = "aarch64", target_arch = "x86_64"),
     any(target_os = "android", target_os = "linux")
 ))]
 mod sys;
@@ -43,7 +44,10 @@ impl fmt::Display for BinderError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Unsupported => {
-                write!(f, "direct /dev/binder requires aarch64 Linux/Android")
+                write!(
+                    f,
+                    "direct /dev/binder requires aarch64 or x86_64 Linux/Android"
+                )
             }
             Self::Unavailable(msg) => write!(f, "binder unavailable: {msg}"),
             Self::Protocol(msg) => write!(f, "binder wire protocol error: {msg}"),
@@ -58,7 +62,7 @@ impl Error for BinderError {}
 /// Standalone `/dev/binder` session capable of talking to any Android system service.
 pub struct BinderClient {
     #[cfg(all(
-        target_arch = "aarch64",
+        any(target_arch = "aarch64", target_arch = "x86_64"),
         any(target_os = "android", target_os = "linux")
     ))]
     inner: sys::RawBinderClient,
@@ -72,7 +76,7 @@ impl fmt::Debug for BinderClient {
 
 #[cfg_attr(
     not(all(
-        target_arch = "aarch64",
+        any(target_arch = "aarch64", target_arch = "x86_64"),
         any(target_os = "android", target_os = "linux")
     )),
     allow(clippy::unused_self)
@@ -84,7 +88,7 @@ impl BinderClient {
     /// Returns [`BinderError`] if unsupported on this target or `/dev/binder` fails to initialize.
     pub fn open() -> Result<Self, BinderError> {
         #[cfg(all(
-            target_arch = "aarch64",
+            any(target_arch = "aarch64", target_arch = "x86_64"),
             any(target_os = "android", target_os = "linux")
         ))]
         {
@@ -93,7 +97,7 @@ impl BinderClient {
             })
         }
         #[cfg(not(all(
-            target_arch = "aarch64",
+            any(target_arch = "aarch64", target_arch = "x86_64"),
             any(target_os = "android", target_os = "linux")
         )))]
         {
@@ -107,14 +111,14 @@ impl BinderClient {
     /// Returns [`BinderError`] if the transaction fails or the service is not registered.
     pub fn check_service(&self, name: &str) -> Result<ServiceHandle, BinderError> {
         #[cfg(all(
-            target_arch = "aarch64",
+            any(target_arch = "aarch64", target_arch = "x86_64"),
             any(target_os = "android", target_os = "linux")
         ))]
         {
             self.inner.check_service(name)
         }
         #[cfg(not(all(
-            target_arch = "aarch64",
+            any(target_arch = "aarch64", target_arch = "x86_64"),
             any(target_os = "android", target_os = "linux")
         )))]
         {
@@ -129,14 +133,14 @@ impl BinderClient {
     /// Returns [`BinderError`] if the remote binder is dead or unreachable.
     pub fn ping(&self, handle: ServiceHandle) -> Result<(), BinderError> {
         #[cfg(all(
-            target_arch = "aarch64",
+            any(target_arch = "aarch64", target_arch = "x86_64"),
             any(target_os = "android", target_os = "linux")
         ))]
         {
             self.inner.ping(handle)
         }
         #[cfg(not(all(
-            target_arch = "aarch64",
+            any(target_arch = "aarch64", target_arch = "x86_64"),
             any(target_os = "android", target_os = "linux")
         )))]
         {
@@ -151,14 +155,14 @@ impl BinderClient {
     /// Returns [`BinderError`] if the transaction fails or the returned `String16` is malformed.
     pub fn interface_descriptor(&self, handle: ServiceHandle) -> Result<String, BinderError> {
         #[cfg(all(
-            target_arch = "aarch64",
+            any(target_arch = "aarch64", target_arch = "x86_64"),
             any(target_os = "android", target_os = "linux")
         ))]
         {
             self.inner.interface_descriptor(handle)
         }
         #[cfg(not(all(
-            target_arch = "aarch64",
+            any(target_arch = "aarch64", target_arch = "x86_64"),
             any(target_os = "android", target_os = "linux")
         )))]
         {
@@ -179,14 +183,14 @@ impl BinderClient {
         parcel: &parcel::ParcelBuf,
     ) -> Result<ParcelReply, BinderError> {
         #[cfg(all(
-            target_arch = "aarch64",
+            any(target_arch = "aarch64", target_arch = "x86_64"),
             any(target_os = "android", target_os = "linux")
         ))]
         {
             self.inner.transact(handle, code, flags, parcel)
         }
         #[cfg(not(all(
-            target_arch = "aarch64",
+            any(target_arch = "aarch64", target_arch = "x86_64"),
             any(target_os = "android", target_os = "linux")
         )))]
         {
@@ -214,14 +218,14 @@ impl BinderClient {
         args: &[&str],
     ) -> Result<(), BinderError> {
         #[cfg(all(
-            target_arch = "aarch64",
+            any(target_arch = "aarch64", target_arch = "x86_64"),
             any(target_os = "android", target_os = "linux")
         ))]
         {
             self.inner.shell_command_strs(handle, args)
         }
         #[cfg(not(all(
-            target_arch = "aarch64",
+            any(target_arch = "aarch64", target_arch = "x86_64"),
             any(target_os = "android", target_os = "linux")
         )))]
         {
@@ -241,7 +245,7 @@ impl BinderClient {
         user_id: i32,
     ) -> Result<Option<String>, BinderError> {
         #[cfg(all(
-            target_arch = "aarch64",
+            any(target_arch = "aarch64", target_arch = "x86_64"),
             any(target_os = "android", target_os = "linux")
         ))]
         {
@@ -249,7 +253,7 @@ impl BinderClient {
                 .get_primary_clip_text(clipboard, package, user_id)
         }
         #[cfg(not(all(
-            target_arch = "aarch64",
+            any(target_arch = "aarch64", target_arch = "x86_64"),
             any(target_os = "android", target_os = "linux")
         )))]
         {
@@ -270,7 +274,7 @@ impl BinderClient {
         user_id: i32,
     ) -> Result<(), BinderError> {
         #[cfg(all(
-            target_arch = "aarch64",
+            any(target_arch = "aarch64", target_arch = "x86_64"),
             any(target_os = "android", target_os = "linux")
         ))]
         {
@@ -278,7 +282,7 @@ impl BinderClient {
                 .set_primary_clip_text(clipboard, text, package, user_id)
         }
         #[cfg(not(all(
-            target_arch = "aarch64",
+            any(target_arch = "aarch64", target_arch = "x86_64"),
             any(target_os = "android", target_os = "linux")
         )))]
         {
@@ -290,14 +294,14 @@ impl BinderClient {
     /// Releases a previously acquired [`ServiceHandle`] (`BC_RELEASE` + `BC_DECREFS`).
     pub fn release_handle(&self, handle: ServiceHandle) {
         #[cfg(all(
-            target_arch = "aarch64",
+            any(target_arch = "aarch64", target_arch = "x86_64"),
             any(target_os = "android", target_os = "linux")
         ))]
         {
             self.inner.release_handle(handle);
         }
         #[cfg(not(all(
-            target_arch = "aarch64",
+            any(target_arch = "aarch64", target_arch = "x86_64"),
             any(target_os = "android", target_os = "linux")
         )))]
         {
@@ -339,27 +343,27 @@ impl PollEvents {
     }
 }
 
-/// Returns `true` when the current target supports direct `svc #0` `/dev/binder` IPC.
+/// Returns `true` when the current target supports direct `/dev/binder` syscalls (`aarch64` or `x86_64` Linux/Android).
 #[must_use]
 pub const fn is_supported() -> bool {
     cfg!(all(
-        target_arch = "aarch64",
+        any(target_arch = "aarch64", target_arch = "x86_64"),
         any(target_os = "android", target_os = "linux")
     ))
 }
 
-/// Fills `buf` with OS-grade cryptographic randomness (`SYS_GETRANDOM` on `AArch64` Linux/Android,
+/// Fills `buf` with OS-grade cryptographic randomness (`SYS_GETRANDOM` on `aarch64`/`x86_64` Linux/Android,
 /// falling back to `/dev/urandom`).
 ///
 /// # Errors
 /// Returns [`BinderError::Unavailable`] if neither kernel CSPRNG source succeeds.
 pub fn fill_random(buf: &mut [u8]) -> Result<(), BinderError> {
     #[cfg(all(
-        target_arch = "aarch64",
+        any(target_arch = "aarch64", target_arch = "x86_64"),
         any(target_os = "android", target_os = "linux")
     ))]
     {
-        if sys::fill_random_aarch64(buf).is_ok() {
+        if sys::fill_random_native(buf).is_ok() {
             return Ok(());
         }
     }
@@ -387,14 +391,14 @@ pub fn shell_activity(args: &[String]) -> Result<(), BinderError> {
 /// reports an exception or error diagnostic.
 pub fn shell_activity_strs(args: &[&str]) -> Result<(), BinderError> {
     #[cfg(all(
-        target_arch = "aarch64",
+        any(target_arch = "aarch64", target_arch = "x86_64"),
         any(target_os = "android", target_os = "linux")
     ))]
     {
-        sys::shell_activity_aarch64(args)
+        sys::shell_activity_native(args)
     }
     #[cfg(not(all(
-        target_arch = "aarch64",
+        any(target_arch = "aarch64", target_arch = "x86_64"),
         any(target_os = "android", target_os = "linux")
     )))]
     {
@@ -410,14 +414,14 @@ pub fn shell_activity_strs(args: &[&str]) -> Result<(), BinderError> {
 /// Returns [`BinderError`] if unsupported, denied, or the clip is not plain text.
 pub fn clipboard_get(package: &str, user_id: i32) -> Result<Option<String>, BinderError> {
     #[cfg(all(
-        target_arch = "aarch64",
+        any(target_arch = "aarch64", target_arch = "x86_64"),
         any(target_os = "android", target_os = "linux")
     ))]
     {
-        sys::clipboard_get_aarch64(package, user_id)
+        sys::clipboard_get_native(package, user_id)
     }
     #[cfg(not(all(
-        target_arch = "aarch64",
+        any(target_arch = "aarch64", target_arch = "x86_64"),
         any(target_os = "android", target_os = "linux")
     )))]
     {
@@ -433,14 +437,14 @@ pub fn clipboard_get(package: &str, user_id: i32) -> Result<Option<String>, Bind
 /// Returns [`BinderError`] if unsupported, denied, or Binder reports a remote exception.
 pub fn clipboard_set(text: &str, package: &str, user_id: i32) -> Result<(), BinderError> {
     #[cfg(all(
-        target_arch = "aarch64",
+        any(target_arch = "aarch64", target_arch = "x86_64"),
         any(target_os = "android", target_os = "linux")
     ))]
     {
-        sys::clipboard_set_aarch64(text, package, user_id)
+        sys::clipboard_set_native(text, package, user_id)
     }
     #[cfg(not(all(
-        target_arch = "aarch64",
+        any(target_arch = "aarch64", target_arch = "x86_64"),
         any(target_os = "android", target_os = "linux")
     )))]
     {
@@ -458,14 +462,14 @@ pub fn clipboard_set(text: &str, package: &str, user_id: i32) -> Result<(), Bind
 /// Returns [`BinderError`] if unsupported, permission is denied, or Binder fails.
 pub fn wake_lock_acquire(tag: &str, package: &str) -> Result<(), BinderError> {
     #[cfg(all(
-        target_arch = "aarch64",
+        any(target_arch = "aarch64", target_arch = "x86_64"),
         any(target_os = "android", target_os = "linux")
     ))]
     {
-        sys::wake_lock_acquire_aarch64(tag, package)
+        sys::wake_lock_acquire_native(tag, package)
     }
     #[cfg(not(all(
-        target_arch = "aarch64",
+        any(target_arch = "aarch64", target_arch = "x86_64"),
         any(target_os = "android", target_os = "linux")
     )))]
     {
@@ -480,14 +484,14 @@ pub fn wake_lock_acquire(tag: &str, package: &str) -> Result<(), BinderError> {
 /// Returns [`BinderError`] if unsupported or Binder fails.
 pub fn wake_lock_release() -> Result<(), BinderError> {
     #[cfg(all(
-        target_arch = "aarch64",
+        any(target_arch = "aarch64", target_arch = "x86_64"),
         any(target_os = "android", target_os = "linux")
     ))]
     {
-        sys::wake_lock_release_aarch64()
+        sys::wake_lock_release_native()
     }
     #[cfg(not(all(
-        target_arch = "aarch64",
+        any(target_arch = "aarch64", target_arch = "x86_64"),
         any(target_os = "android", target_os = "linux")
     )))]
     {
@@ -506,14 +510,14 @@ pub fn poll_fds(
     timeout: Duration,
 ) -> io::Result<(PollEvents, PollEvents)> {
     #[cfg(all(
-        target_arch = "aarch64",
+        any(target_arch = "aarch64", target_arch = "x86_64"),
         any(target_os = "android", target_os = "linux")
     ))]
     {
-        sys::poll_fds_aarch64(fd0, fd1, timeout)
+        sys::poll_fds_native(fd0, fd1, timeout)
     }
     #[cfg(not(all(
-        target_arch = "aarch64",
+        any(target_arch = "aarch64", target_arch = "x86_64"),
         any(target_os = "android", target_os = "linux")
     )))]
     {
@@ -524,7 +528,7 @@ pub fn poll_fds(
 
 #[cfg(test)]
 mod tests {
-    use super::{BinderClient, PollEvents, fill_random, is_supported};
+    use super::{BinderClient, BinderError, PollEvents, fill_random, is_supported};
 
     #[test]
     fn fill_random_produces_non_trivial_entropy() {
@@ -545,9 +549,46 @@ mod tests {
     }
 
     #[test]
-    fn host_stub_reports_unsupported_cleanly() {
+    fn open_fails_cleanly_when_binder_absent_or_unsupported() {
         if !is_supported() {
-            assert!(BinderClient::open().is_err());
+            assert_eq!(BinderClient::open().unwrap_err(), BinderError::Unsupported);
+        } else if !std::path::Path::new("/dev/binder").exists() {
+            assert!(matches!(
+                BinderClient::open(),
+                Err(BinderError::Unavailable(_))
+            ));
         }
+    }
+
+    #[cfg(all(
+        any(target_arch = "aarch64", target_arch = "x86_64"),
+        any(target_os = "android", target_os = "linux")
+    ))]
+    #[test]
+    fn poll_fds_detects_timeout_and_readable_socket() {
+        use std::io::Write;
+        use std::os::fd::AsFd;
+        use std::os::unix::net::UnixStream;
+        use std::time::Duration;
+
+        let (mut tx, rx) = UnixStream::pair().expect("socket pair");
+        let (ev0, ev1) = super::poll_fds(
+            Some((rx.as_fd(), PollEvents::IN)),
+            None,
+            Duration::from_millis(5),
+        )
+        .expect("ppoll timeout");
+        assert_eq!(ev0, PollEvents::EMPTY);
+        assert_eq!(ev1, PollEvents::EMPTY);
+
+        tx.write_all(b"ok").expect("write");
+        let (ev0, ev1) = super::poll_fds(
+            Some((rx.as_fd(), PollEvents::IN)),
+            None,
+            Duration::from_millis(50),
+        )
+        .expect("ppoll readable");
+        assert!(ev0.is_readable());
+        assert_eq!(ev1, PollEvents::EMPTY);
     }
 }

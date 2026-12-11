@@ -134,6 +134,56 @@ impl ApiRequest {
     }
 }
 
+/// Result of classifying a direct `IClipboard::getPrimaryClip` `/dev/binder` call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DirectClipboardDecision {
+    /// Non-null `ClipData` decoded (including an explicit empty string `""`).
+    /// Android's `ClipboardService` only returns a non-null `ClipData` parcel when
+    /// clipboard read access was granted, so the fast path is provably safe.
+    Allowed(Vec<u8>),
+    /// `getPrimaryClip` returned `NoException` with a null `ClipData` (`Ok(None)`).
+    /// On Android 10-17 this reply (`00 00 00 00 00 00 00 00`) is wire-identical
+    /// between a genuinely cleared clipboard and a silent background access denial
+    /// (`ClipboardService: Denying clipboard access ... not in focus`).
+    /// Fail closed to `TermuxApiReceiver` so background reads never silently drop data.
+    AmbiguousNullFallback,
+    /// Direct `/dev/binder` returned an error (unsupported target, remote exception,
+    /// rich non-plain clip, etc.); fail closed to `TermuxApiReceiver`.
+    ErrorFallback,
+}
+
+/// Applies the fail-closed Background-`IClipboard`-Guard to a direct Binder clipboard read.
+#[must_use]
+pub fn classify_direct_clipboard_get<E>(res: Result<Option<String>, E>) -> DirectClipboardDecision {
+    match res {
+        Ok(Some(text)) => DirectClipboardDecision::Allowed(text.into_bytes()),
+        Ok(None) => DirectClipboardDecision::AmbiguousNullFallback,
+        Err(_) => DirectClipboardDecision::ErrorFallback,
+    }
+}
+
+/// Extracts the effective UID (`euid`, second field on the `Uid:` line) from `/proc/self/status`.
+#[must_use]
+pub fn parse_euid_from_proc_status(status: &str) -> Option<u32> {
+    let line = status.lines().find(|l| l.starts_with("Uid:"))?;
+    let euid_str = line.split_whitespace().nth(2)?;
+    euid_str.parse::<u32>().ok()
+}
+
+/// Resolves the Android calling package matching the current UID:
+/// `"com.android.shell"` when running under `adb shell` (`euid == 2000`),
+/// and `"com.termux"` in all normal Termux / app contexts.
+#[must_use]
+pub fn resolve_calling_package() -> &'static str {
+    const AID_SHELL: u32 = 2000;
+    if let Ok(status) = std::fs::read_to_string("/proc/self/status")
+        && parse_euid_from_proc_status(&status) == Some(AID_SHELL)
+    {
+        return "com.android.shell";
+    }
+    "com.termux"
+}
+
 /// Validates `TERMUX__USER_ID` identically to upstream Termux shell scripts.
 #[must_use]
 pub fn sanitize_user_id(raw: Option<&str>) -> String {
@@ -229,8 +279,9 @@ pub fn build_view_args(url: &str, component: Option<&str>, user_id: &str) -> Vec
 ))]
 mod android {
     use super::{
-        ANDROID_CMD_BIN, ApiRequest, IpcError, build_broadcast_args, build_service_args,
-        build_service_args_with_subcommand, build_view_args, resolve_user_id,
+        ANDROID_CMD_BIN, ApiRequest, DirectClipboardDecision, IpcError, build_broadcast_args,
+        build_service_args, build_service_args_with_subcommand, build_view_args,
+        classify_direct_clipboard_get, resolve_calling_package, resolve_user_id,
     };
     use std::env;
     use std::fmt::Write as _;
@@ -1115,7 +1166,6 @@ mod android {
         }
     }
 
-    const TERMUX_PACKAGE: &str = "com.termux";
     const MAX_DIRECT_BINDER_CLIP_BYTES: usize = 512 * 1024;
 
     fn direct_clipboard_enabled() -> bool {
@@ -1127,16 +1177,34 @@ mod android {
             let profile = profiling_enabled();
             let t0 = Instant::now();
             let uid = resolve_user_id().parse::<i32>().unwrap_or(0);
-            if let Ok(opt_text) = termux_binder::clipboard_get(TERMUX_PACKAGE, uid) {
-                let bytes = opt_text.map_or_else(Vec::new, String::into_bytes);
-                if profile {
-                    eprintln!(
-                        "[profile] transport=iclipboard method=getPrimaryClip total={}us bytes={}",
-                        t0.elapsed().as_micros(),
-                        bytes.len()
-                    );
+            let pkg = resolve_calling_package();
+            match classify_direct_clipboard_get(termux_binder::clipboard_get(pkg, uid)) {
+                DirectClipboardDecision::Allowed(bytes) => {
+                    if profile {
+                        eprintln!(
+                            "[profile] transport=iclipboard method=getPrimaryClip total={}us bytes={}",
+                            t0.elapsed().as_micros(),
+                            bytes.len()
+                        );
+                    }
+                    return Ok(bytes);
                 }
-                return Ok(bytes);
+                DirectClipboardDecision::AmbiguousNullFallback => {
+                    if profile {
+                        eprintln!(
+                            "[profile] transport=iclipboard method=getPrimaryClip guard=ambiguous_null_fallback total={}us",
+                            t0.elapsed().as_micros()
+                        );
+                    }
+                }
+                DirectClipboardDecision::ErrorFallback => {
+                    if profile {
+                        eprintln!(
+                            "[profile] transport=iclipboard method=getPrimaryClip guard=error_fallback total={}us",
+                            t0.elapsed().as_micros()
+                        );
+                    }
+                }
             }
         }
         let req = ApiRequest::new("Clipboard").wait_for_cmd_exit(false);
@@ -1151,7 +1219,8 @@ mod android {
             let profile = profiling_enabled();
             let t0 = Instant::now();
             let uid = resolve_user_id().parse::<i32>().unwrap_or(0);
-            if termux_binder::clipboard_set(text, TERMUX_PACKAGE, uid).is_ok() {
+            let pkg = resolve_calling_package();
+            if termux_binder::clipboard_set(text, pkg, uid).is_ok() {
                 if profile {
                     eprintln!(
                         "[profile] transport=iclipboard method=setPrimaryClip total={}us bytes={}",
@@ -1327,9 +1396,47 @@ pub fn start_view(url: &str, component: Option<&str>, timeout: Duration) -> Resu
 #[cfg(test)]
 mod tests {
     use super::{
-        ApiRequest, build_broadcast_args, build_service_args, build_service_args_with_subcommand,
-        build_view_args, sanitize_user_id,
+        ApiRequest, DirectClipboardDecision, build_broadcast_args, build_service_args,
+        build_service_args_with_subcommand, build_view_args, classify_direct_clipboard_get,
+        parse_euid_from_proc_status, sanitize_user_id,
     };
+
+    #[test]
+    fn background_clipboard_guard_fails_closed_on_ambiguous_null_reply() {
+        assert_eq!(
+            classify_direct_clipboard_get::<&str>(Ok(Some("secret".to_owned()))),
+            DirectClipboardDecision::Allowed(b"secret".to_vec())
+        );
+        // Explicit empty string clip (`present=1, mText=""`) is provably allowed.
+        assert_eq!(
+            classify_direct_clipboard_get::<&str>(Ok(Some(String::new()))),
+            DirectClipboardDecision::Allowed(Vec::new())
+        );
+        // Null ClipData (`present=0`) is wire-identical to silent background denial -> fallback!
+        assert_eq!(
+            classify_direct_clipboard_get::<&str>(Ok(None)),
+            DirectClipboardDecision::AmbiguousNullFallback
+        );
+        assert_eq!(
+            classify_direct_clipboard_get(Err("remote exception -1")),
+            DirectClipboardDecision::ErrorFallback
+        );
+        assert_eq!(
+            classify_direct_clipboard_get(Err("ClipData contains bitmap icon")),
+            DirectClipboardDecision::ErrorFallback
+        );
+    }
+
+    #[test]
+    fn proc_status_euid_parser_distinguishes_adb_shell_from_app_uids() {
+        let shell = "Name:\tsh\nUid:\t2000\t2000\t2000\t2000\nGid:\t2000\t2000\t2000\t2000\n";
+        assert_eq!(parse_euid_from_proc_status(shell), Some(2000));
+
+        let termux = "Name:\tbash\nUid:\t10234\t10234\t10234\t10234\n";
+        assert_eq!(parse_euid_from_proc_status(termux), Some(10234));
+
+        assert_eq!(parse_euid_from_proc_status("Name:\tfoo\n"), None);
+    }
 
     #[test]
     fn user_id_sanitization_matches_termux_shell_rules() {

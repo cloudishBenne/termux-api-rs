@@ -16,7 +16,15 @@ const ELF_MAGIC: [u8; 4] = *b"\x7fELF";
 const ELF_CLASS_64: u8 = 2;
 const ELF_DATA_LSB: u8 = 1;
 const ELF_MACHINE_AARCH64: u16 = 183;
+const PT_LOAD: u32 = 1;
 const PT_INTERP: u32 = 3;
+const ANDROID_PAGE_ALIGN: u64 = 0x4000;
+
+fn cargo_target_dir(root: &Path) -> PathBuf {
+    env::var_os("CARGO_TARGET_DIR")
+        .filter(|val| !val.is_empty())
+        .map_or_else(|| root.join("target"), PathBuf::from)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeployTarget {
@@ -148,27 +156,37 @@ pub fn verify_elf_aarch64_static_bytes(bytes: &[u8]) -> Result<(), String> {
     .map_err(|_| "ELF e_phoff overflow".to_owned())?;
     let phentsize = usize::from(u16::from_le_bytes([bytes[54], bytes[55]]));
     let phnum = usize::from(u16::from_le_bytes([bytes[56], bytes[57]]));
-    if phentsize < 4 {
-        return Err(format!("invalid ELF e_phentsize={phentsize}"));
+    if phentsize < 56 {
+        return Err(format!("invalid ELF64 e_phentsize={phentsize}"));
     }
+    let mut load_segments = 0_usize;
     for i in 0..phnum {
         let start = phoff
             .checked_add(i.saturating_mul(phentsize))
             .ok_or_else(|| "ELF program header offset overflow".to_owned())?;
-        let Some(p_type_bytes) = bytes.get(start..start + 4) else {
+        let Some(phdr) = bytes.get(start..start + 56) else {
             return Err("truncated ELF program header table".to_owned());
         };
-        let p_type = u32::from_le_bytes([
-            p_type_bytes[0],
-            p_type_bytes[1],
-            p_type_bytes[2],
-            p_type_bytes[3],
-        ]);
+        let p_type = u32::from_le_bytes([phdr[0], phdr[1], phdr[2], phdr[3]]);
         if p_type == PT_INTERP {
             return Err(
                 "binary contains PT_INTERP (expected static ELF without linker64)".to_owned(),
             );
         }
+        if p_type == PT_LOAD {
+            load_segments += 1;
+            let p_align = u64::from_le_bytes([
+                phdr[48], phdr[49], phdr[50], phdr[51], phdr[52], phdr[53], phdr[54], phdr[55],
+            ]);
+            if p_align < ANDROID_PAGE_ALIGN || !p_align.is_power_of_two() {
+                return Err(format!(
+                    "PT_LOAD segment {i} has p_align=0x{p_align:x} (expected >= 0x{ANDROID_PAGE_ALIGN:x} for 16 KiB Android pages)"
+                ));
+            }
+        }
+    }
+    if load_segments == 0 {
+        return Err("ELF binary has no PT_LOAD segments".to_owned());
     }
     Ok(())
 }
@@ -265,8 +283,7 @@ pub fn android_bash_builtin(root: &Path) -> Result<PathBuf, String> {
         .env("CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS", rustflags);
     run_cmd(build)?;
 
-    let so_path = root
-        .join("target")
+    let so_path = cargo_target_dir(root)
         .join(ANDROID_NDK_TARGET)
         .join("release")
         .join(BASH_BUILTIN_SO);
@@ -345,7 +362,7 @@ pub fn android_build(root: &Path, packages: &[&str]) -> Result<PathBuf, String> 
     apply_static_android_env(&mut cmd, &rust_lld);
     run_cmd(cmd)?;
 
-    let out_dir = root.join("target").join(ANDROID_TARGET).join("release");
+    let out_dir = cargo_target_dir(root).join(ANDROID_TARGET).join("release");
     for pkg in packages {
         let bin = out_dir.join(pkg);
         verify_elf_aarch64_file(&bin)?;
@@ -364,11 +381,11 @@ fn build_native(root: &Path, packages: &[&str]) -> Result<PathBuf, String> {
         cmd.args(["-p", pkg]);
     }
     run_cmd(cmd)?;
-    Ok(root.join("target/release"))
+    Ok(cargo_target_dir(root).join("release"))
 }
 
 fn build_x86_v2(root: &Path, packages: &[&str]) -> Result<PathBuf, String> {
-    let target_dir = root.join("target/x86-64-v2");
+    let target_dir = cargo_target_dir(root).join("x86-64-v2");
     let mut rustflags = String::from("-C target-cpu=x86-64-v2");
     if let Ok(home) = env::var("HOME") {
         let mold_bin = PathBuf::from(home).join(".local/lib/mold/bin");
@@ -512,12 +529,29 @@ pub fn deploy(
 }
 
 pub fn deps_check(root: &Path, strict: bool) -> Result<(), String> {
+    let lock_path = root.join("Cargo.lock");
+    let lock_content = fs::read_to_string(&lock_path)
+        .map_err(|err| format!("failed to read {}: {err}", lock_path.display()))?;
+    let external_sources: Vec<&str> = lock_content
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with("source = "))
+        .collect();
+    if !external_sources.is_empty() {
+        return Err(format!(
+            "Cargo.lock contains {} external crate source(s); expected 0 external crates",
+            external_sources.len()
+        ));
+    }
+
     let mut cmd = Command::new("cargo");
     cmd.current_dir(root)
         .args(["tree", "--duplicates", "--workspace"]);
     let stdout = capture_cmd(cmd)?;
     if stdout.trim().is_empty() {
-        println!("deps-check: zero duplicate dependencies in workspace");
+        println!(
+            "deps-check: 0 external crates in Cargo.lock and 0 duplicate workspace dependencies"
+        );
         return Ok(());
     }
     print!("{stdout}");
@@ -545,7 +579,11 @@ mod tests {
         valid[54..56].copy_from_slice(&56_u16.to_le_bytes());
         valid[56..58].copy_from_slice(&1_u16.to_le_bytes());
         valid[64..68].copy_from_slice(&1_u32.to_le_bytes()); // PT_LOAD
+        valid[112..120].copy_from_slice(&0x4000_u64.to_le_bytes()); // p_align = 16 KiB
         assert!(verify_elf_aarch64_static_bytes(&valid).is_ok());
+        let mut misaligned = valid;
+        misaligned[112..120].copy_from_slice(&0x1000_u64.to_le_bytes()); // 4 KiB -> reject
+        assert!(verify_elf_aarch64_static_bytes(&misaligned).is_err());
         let mut cdylib = valid;
         cdylib[16..18].copy_from_slice(&ELF_TYPE_DYN.to_le_bytes());
         assert!(verify_elf_aarch64_cdylib_bytes(&cdylib).is_ok());

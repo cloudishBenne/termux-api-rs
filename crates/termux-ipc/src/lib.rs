@@ -115,6 +115,21 @@ impl ApiRequest {
     }
 
     #[must_use]
+    pub fn extra_long_array(mut self, key: &str, values: &[i64]) -> Self {
+        let mut csv = String::with_capacity(values.len().saturating_mul(6));
+        for (idx, val) in values.iter().enumerate() {
+            if idx > 0 {
+                csv.push(',');
+            }
+            csv.push_str(&val.to_string());
+        }
+        self.extras.push("--ela".to_owned());
+        self.extras.push(key.to_owned());
+        self.extras.push(csv);
+        self
+    }
+
+    #[must_use]
     pub fn stdin_payload(mut self, bytes: Vec<u8>) -> Self {
         self.stdin_payload = Some(bytes);
         self
@@ -223,14 +238,62 @@ pub fn build_view_args(url: &str, component: Option<&str>, user_id: &str) -> Vec
     args
 }
 
+/// Target brightness value for `termux-brightness`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrightnessTarget {
+    Level(u8),
+    Auto,
+}
+
+/// Canonical Termux audio stream names and their Android `AudioManager.STREAM_*` IDs.
+pub const AUDIO_STREAMS: &[(&str, i32)] = &[
+    ("alarm", 4),
+    ("call", 0),
+    ("notification", 5),
+    ("ring", 2),
+    ("system", 1),
+    ("music", 3),
+];
+
+/// Resolves a Termux `termux-volume` stream name to its Android `AudioManager.STREAM_*` ID.
+#[must_use]
+pub fn parse_audio_stream(name: &str) -> Option<i32> {
+    match name.to_ascii_lowercase().as_str() {
+        "call" => Some(0),
+        "system" => Some(1),
+        "ring" => Some(2),
+        "music" => Some(3),
+        "alarm" => Some(4),
+        "notification" => Some(5),
+        _ => None,
+    }
+}
+
+/// Formats audio stream volume snapshots matching upstream `termux-volume` JSON output.
+#[must_use]
+pub fn format_volume_json(entries: &[(&str, i32, i32)]) -> Vec<u8> {
+    use std::fmt::Write as _;
+    let mut out = String::from("[\n");
+    for (idx, &(stream, volume, max_volume)) in entries.iter().enumerate() {
+        let comma = if idx + 1 < entries.len() { "," } else { "" };
+        let _ = writeln!(
+            out,
+            "  {{\n    \"stream\": \"{stream}\",\n    \"volume\": {volume},\n    \"max_volume\": {max_volume}\n  }}{comma}"
+        );
+    }
+    out.push_str("]\n");
+    out.into_bytes()
+}
+
 #[cfg(any(
     target_os = "android",
     all(target_os = "linux", target_arch = "aarch64")
 ))]
 mod android {
     use super::{
-        ANDROID_CMD_BIN, ApiRequest, IpcError, build_broadcast_args, build_service_args,
-        build_service_args_with_subcommand, build_view_args, resolve_user_id,
+        ANDROID_CMD_BIN, AUDIO_STREAMS, ApiRequest, BrightnessTarget, IpcError,
+        build_broadcast_args, build_service_args, build_service_args_with_subcommand,
+        build_view_args, format_volume_json, parse_audio_stream, resolve_user_id,
     };
     use std::env;
     use std::fmt::Write as _;
@@ -1200,6 +1263,126 @@ mod android {
         let args = build_view_args(url, component, &uid);
         run_cmd_only(&args, timeout)
     }
+
+    fn direct_aidl_enabled() -> bool {
+        binder_enabled() && env::var_os("TERMUX_API_RS_DISABLE_DIRECT_AIDL").is_none()
+    }
+
+    fn resolve_calling_package() -> String {
+        if let Ok(pkg) = env::var("TERMUX_API_RS_PACKAGE")
+            && !pkg.is_empty()
+        {
+            return pkg;
+        }
+        if env::var_os("TERMUX_VERSION").is_some()
+            || std::path::Path::new("/data/data/com.termux").exists()
+        {
+            TERMUX_PACKAGE.to_owned()
+        } else {
+            "com.android.shell".to_owned()
+        }
+    }
+
+    pub fn vibrate(duration_ms: i32, force: bool) -> Result<(), IpcError> {
+        if direct_aidl_enabled() {
+            let pkg = resolve_calling_package();
+            let t0 = Instant::now();
+            if termux_binder::vibrator_vibrate_oneshot(duration_ms, None, force, &pkg).is_ok() {
+                if profiling_enabled() {
+                    eprintln!(
+                        "[profile] transport=ivibrator method=vibrate total={}us duration_ms={duration_ms} force={force}",
+                        t0.elapsed().as_micros()
+                    );
+                }
+                return Ok(());
+            }
+        }
+        let mut req = ApiRequest::new("Vibrate").extra_int("duration", i64::from(duration_ms));
+        if force {
+            req = req.extra_bool("force", true);
+        }
+        invoke_api(&req).map(|_| ())
+    }
+
+    pub fn volume_list() -> Result<Vec<u8>, IpcError> {
+        if direct_aidl_enabled() {
+            let t0 = Instant::now();
+            let mut entries = Vec::with_capacity(AUDIO_STREAMS.len());
+            let mut all_ok = true;
+            for &(name, stream_id) in AUDIO_STREAMS {
+                if let (Ok(vol), Ok(max_vol)) = (
+                    termux_binder::audio_get_stream_volume(stream_id),
+                    termux_binder::audio_get_stream_max_volume(stream_id),
+                ) {
+                    entries.push((name, vol, max_vol));
+                } else {
+                    all_ok = false;
+                    break;
+                }
+            }
+            if all_ok {
+                let json = format_volume_json(&entries);
+                if profiling_enabled() {
+                    eprintln!(
+                        "[profile] transport=iaudio method=list total={}us streams={}",
+                        t0.elapsed().as_micros(),
+                        entries.len()
+                    );
+                }
+                return Ok(json);
+            }
+        }
+        let req = ApiRequest::new("Volume");
+        invoke_api(&req)
+    }
+
+    pub fn volume_set(stream: &str, volume: i32) -> Result<(), IpcError> {
+        if direct_aidl_enabled()
+            && let Some(stream_id) = parse_audio_stream(stream)
+        {
+            let pkg = resolve_calling_package();
+            let t0 = Instant::now();
+            if termux_binder::audio_set_stream_volume(stream_id, volume, 0, &pkg).is_ok() {
+                if profiling_enabled() {
+                    eprintln!(
+                        "[profile] transport=iaudio method=setStreamVolume total={}us stream={stream} volume={volume}",
+                        t0.elapsed().as_micros()
+                    );
+                }
+                return Ok(());
+            }
+        }
+        let req = ApiRequest::new("Volume")
+            .extra_str("stream", stream)
+            .extra_int("volume", i64::from(volume));
+        invoke_api(&req).map(|_| ())
+    }
+
+    pub fn brightness_set(target: BrightnessTarget) -> Result<(), IpcError> {
+        match target {
+            BrightnessTarget::Level(level) => {
+                if direct_aidl_enabled() {
+                    let t0 = Instant::now();
+                    let norm = f32::from(level) / 255.0_f32;
+                    if termux_binder::display_set_brightness(0, norm).is_ok() {
+                        if profiling_enabled() {
+                            eprintln!(
+                                "[profile] transport=idisplay method=setBrightness total={}us level={level}",
+                                t0.elapsed().as_micros()
+                            );
+                        }
+                        return Ok(());
+                    }
+                }
+                let req = ApiRequest::new("Brightness").extra_int("brightness", i64::from(level));
+                invoke_api(&req).map(|_| ())
+            }
+            BrightnessTarget::Auto => {
+                let req = ApiRequest::new("Brightness").extra_bool("auto", true);
+                invoke_api(&req).map(|_| ())
+            }
+        }
+    }
 }
 
 /// Invokes a `Termux:API` receiver method over abstract Unix sockets + `/dev/binder`
@@ -1324,11 +1507,110 @@ pub fn start_view(url: &str, component: Option<&str>, timeout: Duration) -> Resu
     }
 }
 
+/// Triggers a one-shot device vibration directly via `IVibratorManagerService`, failing closed
+/// to `TermuxApiReceiver` (`Vibrate`).
+///
+/// # Errors
+/// Returns an [`IpcError`] if unsupported or all transport tiers fail.
+pub fn vibrate(duration_ms: i32, force: bool) -> Result<(), IpcError> {
+    #[cfg(any(
+        target_os = "android",
+        all(target_os = "linux", target_arch = "aarch64")
+    ))]
+    {
+        android::vibrate(duration_ms, force)
+    }
+    #[cfg(not(any(
+        target_os = "android",
+        all(target_os = "linux", target_arch = "aarch64")
+    )))]
+    {
+        let _ = (duration_ms, force);
+        Err(IpcError::Unavailable(
+            "native Android vibrator IPC requires target_os = \"android\"".to_owned(),
+        ))
+    }
+}
+
+/// Reads all audio stream volumes as JSON directly via `IAudioService`, failing closed
+/// to `TermuxApiReceiver` (`Volume`).
+///
+/// # Errors
+/// Returns an [`IpcError`] if unsupported or all transport tiers fail.
+pub fn volume_list() -> Result<Vec<u8>, IpcError> {
+    #[cfg(any(
+        target_os = "android",
+        all(target_os = "linux", target_arch = "aarch64")
+    ))]
+    {
+        android::volume_list()
+    }
+    #[cfg(not(any(
+        target_os = "android",
+        all(target_os = "linux", target_arch = "aarch64")
+    )))]
+    {
+        Err(IpcError::Unavailable(
+            "native Android audio IPC requires target_os = \"android\"".to_owned(),
+        ))
+    }
+}
+
+/// Sets the volume index for an audio stream directly via `IAudioService`, failing closed
+/// to `TermuxApiReceiver` (`Volume`).
+///
+/// # Errors
+/// Returns an [`IpcError`] if unsupported or all transport tiers fail.
+pub fn volume_set(stream: &str, volume: i32) -> Result<(), IpcError> {
+    #[cfg(any(
+        target_os = "android",
+        all(target_os = "linux", target_arch = "aarch64")
+    ))]
+    {
+        android::volume_set(stream, volume)
+    }
+    #[cfg(not(any(
+        target_os = "android",
+        all(target_os = "linux", target_arch = "aarch64")
+    )))]
+    {
+        let _ = (stream, volume);
+        Err(IpcError::Unavailable(
+            "native Android audio IPC requires target_os = \"android\"".to_owned(),
+        ))
+    }
+}
+
+/// Sets screen brightness directly via `IDisplayManager`, failing closed to `TermuxApiReceiver`
+/// (`Brightness`).
+///
+/// # Errors
+/// Returns an [`IpcError`] if unsupported or all transport tiers fail.
+pub fn brightness_set(target: BrightnessTarget) -> Result<(), IpcError> {
+    #[cfg(any(
+        target_os = "android",
+        all(target_os = "linux", target_arch = "aarch64")
+    ))]
+    {
+        android::brightness_set(target)
+    }
+    #[cfg(not(any(
+        target_os = "android",
+        all(target_os = "linux", target_arch = "aarch64")
+    )))]
+    {
+        let _ = target;
+        Err(IpcError::Unavailable(
+            "native Android display IPC requires target_os = \"android\"".to_owned(),
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         ApiRequest, build_broadcast_args, build_service_args, build_service_args_with_subcommand,
-        build_view_args, sanitize_user_id,
+        build_view_args, format_volume_json, parse_audio_stream, sanitize_user_id,
     };
 
     #[test]
@@ -1416,5 +1698,33 @@ mod tests {
                 "https://example.invalid",
             ]
         );
+    }
+
+    #[test]
+    fn extra_long_array_and_audio_helpers_format_cleanly() {
+        let mut req = ApiRequest::new("Notification")
+            .extra_str("title", "Alert")
+            .extra_bool("alert-once", true)
+            .extra_int("led-on", 300)
+            .extra_long_array("vibrate", &[500, 1000, 500]);
+        req.user_id = "0".to_owned();
+        let args = build_broadcast_args(&req, "in", "out");
+        assert!(
+            args.windows(3)
+                .any(|w| w == ["--ela", "vibrate", "500,1000,500"])
+        );
+        assert!(args.windows(3).any(|w| w == ["--ei", "led-on", "300"]));
+        assert!(args.windows(3).any(|w| w == ["--ez", "alert-once", "true"]));
+
+        assert_eq!(parse_audio_stream("music"), Some(3));
+        assert_eq!(parse_audio_stream("ALARM"), Some(4));
+        assert_eq!(parse_audio_stream("invalid"), None);
+
+        let json = String::from_utf8(format_volume_json(&[("alarm", 5, 7), ("music", 8, 15)]))
+            .expect("utf8 json");
+        assert!(json.contains("\"stream\": \"alarm\""));
+        assert!(json.contains("\"volume\": 5"));
+        assert!(json.contains("\"max_volume\": 7"));
+        assert!(json.contains("\"stream\": \"music\""));
     }
 }

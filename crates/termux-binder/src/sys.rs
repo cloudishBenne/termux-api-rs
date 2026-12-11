@@ -10,11 +10,23 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::parcel::{
-    CLIPBOARD_GET_PRIMARY_CLIP_TX, CLIPBOARD_SET_PRIMARY_CLIP_TX, INTERFACE_TX, PING_TX,
-    POWER_ACQUIRE_WAKE_LOCK_TX, POWER_RELEASE_WAKE_LOCK_TX, ParcelBuf, SHELL_COMMAND_TX,
-    SM_CHECK_SERVICE_TX, TF_ACCEPT_FDS, build_acquire_wake_lock_parcel,
-    build_get_primary_clip_parcel, build_release_wake_lock_parcel, build_set_primary_clip_parcel,
-    classify_shell_output, decode_clip_data_text, decode_string16, extract_handles,
+    AUDIO_GET_RINGER_MODE_EXTERNAL_TX, AUDIO_GET_STREAM_MAX_VOLUME_TX,
+    AUDIO_GET_STREAM_MIN_VOLUME_TX, AUDIO_GET_STREAM_VOLUME_TX, AUDIO_IS_STREAM_MUTE_TX,
+    AUDIO_SET_STREAM_VOLUME_TX, CLIPBOARD_GET_PRIMARY_CLIP_TX, CLIPBOARD_SET_PRIMARY_CLIP_TX,
+    DISPLAY_GET_BRIGHTNESS_TX, DISPLAY_GET_DISPLAY_IDS_TX, DISPLAY_GET_STABLE_DISPLAY_SIZE_TX,
+    DISPLAY_SET_BRIGHTNESS_TX, INTERFACE_TX, PING_TX, POWER_ACQUIRE_WAKE_LOCK_TX,
+    POWER_RELEASE_WAKE_LOCK_TX, ParcelBuf, SHELL_COMMAND_TX, SM_CHECK_SERVICE_TX, TF_ACCEPT_FDS,
+    VIBRATOR_CANCEL_VIBRATE_TX, VIBRATOR_GET_CAPABILITIES_TX, VIBRATOR_GET_IDS_TX,
+    VIBRATOR_IS_VIBRATING_TX, VIBRATOR_VIBRATE_TX, build_acquire_wake_lock_parcel,
+    build_audio_empty_parcel, build_audio_set_stream_volume_parcel,
+    build_audio_stream_query_parcel, build_display_get_ids_parcel,
+    build_display_get_stable_size_parcel, build_display_id_parcel,
+    build_display_set_brightness_parcel, build_get_primary_clip_parcel,
+    build_release_wake_lock_parcel, build_set_primary_clip_parcel,
+    build_set_primary_clip_parcel_aosp, build_vibrator_cancel_parcel, build_vibrator_empty_parcel,
+    build_vibrator_is_vibrating_parcel, build_vibrator_vibrate_oneshot_parcel,
+    classify_shell_output, decode_bool_reply, decode_clip_data_text, decode_f32_reply,
+    decode_i32_array_reply, decode_i32_reply, decode_point_reply, decode_string16, extract_handles,
 };
 use crate::{BinderError, ParcelReply, PollEvents, ServiceHandle};
 
@@ -27,6 +39,7 @@ mod nr {
     pub const SYS_READ: usize = 63;
     pub const SYS_PPOLL: usize = 73;
     pub const SYS_GETPID: usize = 172;
+    pub const SYS_GETUID: usize = 174;
     pub const SYS_MUNMAP: usize = 215;
     pub const SYS_MMAP: usize = 222;
     pub const SYS_GETRANDOM: usize = 278;
@@ -40,6 +53,7 @@ mod nr {
     pub const SYS_MUNMAP: usize = 11;
     pub const SYS_IOCTL: usize = 16;
     pub const SYS_GETPID: usize = 39;
+    pub const SYS_GETUID: usize = 102;
     pub const SYS_OPENAT: usize = 257;
     pub const SYS_PPOLL: usize = 271;
     pub const SYS_PIPE2: usize = 293;
@@ -47,8 +61,8 @@ mod nr {
 }
 
 use nr::{
-    SYS_CLOSE, SYS_GETPID, SYS_GETRANDOM, SYS_IOCTL, SYS_MMAP, SYS_MUNMAP, SYS_OPENAT, SYS_PIPE2,
-    SYS_PPOLL, SYS_READ,
+    SYS_CLOSE, SYS_GETPID, SYS_GETRANDOM, SYS_GETUID, SYS_IOCTL, SYS_MMAP, SYS_MUNMAP, SYS_OPENAT,
+    SYS_PIPE2, SYS_PPOLL, SYS_READ,
 };
 
 const AT_FDCWD: usize = usize::MAX - 99;
@@ -93,6 +107,7 @@ const BR_ONEWAY_SPAM_SUSPECT: u32 = 0x0000_7213;
 const BR_TRANSACTION_PENDING_FROZEN: u32 = 0x0000_7214;
 
 static WAKE_LOCK_TOKEN_ANCHOR: u8 = 0xA5;
+static VIBRATOR_TOKEN_ANCHOR: u8 = 0x5A;
 
 #[repr(C)]
 #[derive(Default)]
@@ -226,6 +241,12 @@ fn sys_openat(nul_terminated_path: &[u8], flags: usize) -> Result<i32, i32> {
 fn sys_getpid() -> i32 {
     // SAFETY: `SYS_GETPID` (172 on aarch64, 39 on x86_64) takes no arguments and always returns the current PID.
     let ret = unsafe { syscall6(SYS_GETPID, 0, 0, 0, 0, 0, 0) };
+    i32::try_from(ret).unwrap_or(-1)
+}
+
+fn sys_getuid() -> i32 {
+    // SAFETY: `SYS_GETUID` (174 on aarch64, 102 on x86_64) takes no arguments and always returns the current UID.
+    let ret = unsafe { syscall6(SYS_GETUID, 0, 0, 0, 0, 0, 0) };
     i32::try_from(ret).unwrap_or(-1)
 }
 
@@ -843,6 +864,257 @@ impl RawBinderClient {
         )?;
         let res = self.check_no_exception(&reply);
         self.defer_or_free_buffer(reply.data_buffer);
+        // AOSP Android 17 rejects One UI's two trailing caller metadata fields with
+        // RemoteException(-2) ("Parcel data not fully consumed"); auto-fallback to AOSP layout.
+        if matches!(res, Err(BinderError::RemoteException(-2))) {
+            let aosp_parcel = build_set_primary_clip_parcel_aosp(text, package, user_id)
+                .map_err(BinderError::Protocol)?;
+            let aosp_reply = self.transact_raw(
+                clipboard,
+                CLIPBOARD_SET_PRIMARY_CLIP_TX,
+                TF_ACCEPT_FDS,
+                &aosp_parcel,
+            )?;
+            let aosp_res = self.check_no_exception(&aosp_reply);
+            self.defer_or_free_buffer(aosp_reply.data_buffer);
+            return aosp_res;
+        }
+        res
+    }
+
+    fn transact_decode<T, F>(
+        &self,
+        handle: ServiceHandle,
+        code: u32,
+        parcel: &ParcelBuf,
+        decode: F,
+    ) -> Result<T, BinderError>
+    where
+        F: FnOnce(&[u8]) -> Result<T, &'static str>,
+    {
+        let reply = self.transact_raw(handle, code, 0, parcel)?;
+        let res = self
+            .mmap_slice(reply.data_buffer, reply.data_size)
+            .and_then(|slice| {
+                if let Some(code_bytes) = slice.get(0..4) {
+                    let exc = i32::from_le_bytes([
+                        code_bytes[0],
+                        code_bytes[1],
+                        code_bytes[2],
+                        code_bytes[3],
+                    ]);
+                    if exc != 0 {
+                        return Err(BinderError::RemoteException(exc));
+                    }
+                }
+                decode(slice).map_err(BinderError::Protocol)
+            });
+        self.defer_or_free_buffer(reply.data_buffer);
+        res
+    }
+
+    pub fn audio_get_stream_volume(
+        &self,
+        audio: ServiceHandle,
+        stream: i32,
+    ) -> Result<i32, BinderError> {
+        let parcel = build_audio_stream_query_parcel(stream).map_err(BinderError::Protocol)?;
+        self.transact_decode(audio, AUDIO_GET_STREAM_VOLUME_TX, &parcel, decode_i32_reply)
+    }
+
+    pub fn audio_get_stream_min_volume(
+        &self,
+        audio: ServiceHandle,
+        stream: i32,
+    ) -> Result<i32, BinderError> {
+        let parcel = build_audio_stream_query_parcel(stream).map_err(BinderError::Protocol)?;
+        self.transact_decode(
+            audio,
+            AUDIO_GET_STREAM_MIN_VOLUME_TX,
+            &parcel,
+            decode_i32_reply,
+        )
+    }
+
+    pub fn audio_get_stream_max_volume(
+        &self,
+        audio: ServiceHandle,
+        stream: i32,
+    ) -> Result<i32, BinderError> {
+        let parcel = build_audio_stream_query_parcel(stream).map_err(BinderError::Protocol)?;
+        self.transact_decode(
+            audio,
+            AUDIO_GET_STREAM_MAX_VOLUME_TX,
+            &parcel,
+            decode_i32_reply,
+        )
+    }
+
+    pub fn audio_is_stream_mute(
+        &self,
+        audio: ServiceHandle,
+        stream: i32,
+    ) -> Result<bool, BinderError> {
+        let parcel = build_audio_stream_query_parcel(stream).map_err(BinderError::Protocol)?;
+        self.transact_decode(audio, AUDIO_IS_STREAM_MUTE_TX, &parcel, decode_bool_reply)
+    }
+
+    pub fn audio_get_ringer_mode(&self, audio: ServiceHandle) -> Result<i32, BinderError> {
+        let parcel = build_audio_empty_parcel().map_err(BinderError::Protocol)?;
+        self.transact_decode(
+            audio,
+            AUDIO_GET_RINGER_MODE_EXTERNAL_TX,
+            &parcel,
+            decode_i32_reply,
+        )
+    }
+
+    pub fn audio_set_stream_volume(
+        &self,
+        audio: ServiceHandle,
+        stream: i32,
+        index: i32,
+        flags: i32,
+        package: &str,
+    ) -> Result<(), BinderError> {
+        let parcel = build_audio_set_stream_volume_parcel(stream, index, flags, package)
+            .map_err(BinderError::Protocol)?;
+        let reply = self.transact_raw(audio, AUDIO_SET_STREAM_VOLUME_TX, 0, &parcel)?;
+        let res = self.check_no_exception(&reply);
+        self.defer_or_free_buffer(reply.data_buffer);
+        res
+    }
+
+    pub fn display_get_ids(
+        &self,
+        display: ServiceHandle,
+        include_disabled: bool,
+    ) -> Result<Vec<i32>, BinderError> {
+        let parcel =
+            build_display_get_ids_parcel(include_disabled).map_err(BinderError::Protocol)?;
+        self.transact_decode(
+            display,
+            DISPLAY_GET_DISPLAY_IDS_TX,
+            &parcel,
+            decode_i32_array_reply,
+        )
+    }
+
+    pub fn display_get_stable_size(
+        &self,
+        display: ServiceHandle,
+    ) -> Result<Option<(i32, i32)>, BinderError> {
+        let parcel = build_display_get_stable_size_parcel().map_err(BinderError::Protocol)?;
+        self.transact_decode(
+            display,
+            DISPLAY_GET_STABLE_DISPLAY_SIZE_TX,
+            &parcel,
+            decode_point_reply,
+        )
+    }
+
+    pub fn display_get_brightness(
+        &self,
+        display: ServiceHandle,
+        display_id: i32,
+    ) -> Result<f32, BinderError> {
+        let parcel = build_display_id_parcel(display_id).map_err(BinderError::Protocol)?;
+        self.transact_decode(
+            display,
+            DISPLAY_GET_BRIGHTNESS_TX,
+            &parcel,
+            decode_f32_reply,
+        )
+    }
+
+    pub fn display_set_brightness(
+        &self,
+        display: ServiceHandle,
+        display_id: i32,
+        brightness: f32,
+    ) -> Result<(), BinderError> {
+        let parcel = build_display_set_brightness_parcel(display_id, brightness)
+            .map_err(BinderError::Protocol)?;
+        let reply = self.transact_raw(display, DISPLAY_SET_BRIGHTNESS_TX, 0, &parcel)?;
+        let res = self.check_no_exception(&reply);
+        self.defer_or_free_buffer(reply.data_buffer);
+        res
+    }
+
+    pub fn vibrator_get_ids(&self, vibrator: ServiceHandle) -> Result<Vec<i32>, BinderError> {
+        let parcel = build_vibrator_empty_parcel().map_err(BinderError::Protocol)?;
+        self.transact_decode(
+            vibrator,
+            VIBRATOR_GET_IDS_TX,
+            &parcel,
+            decode_i32_array_reply,
+        )
+    }
+
+    pub fn vibrator_get_capabilities(&self, vibrator: ServiceHandle) -> Result<i32, BinderError> {
+        let parcel = build_vibrator_empty_parcel().map_err(BinderError::Protocol)?;
+        self.transact_decode(
+            vibrator,
+            VIBRATOR_GET_CAPABILITIES_TX,
+            &parcel,
+            decode_i32_reply,
+        )
+    }
+
+    pub fn vibrator_is_vibrating(
+        &self,
+        vibrator: ServiceHandle,
+        vibrator_id: i32,
+    ) -> Result<bool, BinderError> {
+        let parcel =
+            build_vibrator_is_vibrating_parcel(vibrator_id).map_err(BinderError::Protocol)?;
+        self.transact_decode(
+            vibrator,
+            VIBRATOR_IS_VIBRATING_TX,
+            &parcel,
+            decode_bool_reply,
+        )
+    }
+
+    pub fn vibrator_vibrate_oneshot(
+        &self,
+        vibrator: ServiceHandle,
+        duration_ms: i32,
+        amplitude: Option<u8>,
+        force: bool,
+        package: &str,
+        token: u64,
+    ) -> Result<(), BinderError> {
+        let uid = sys_getuid();
+        let parcel = build_vibrator_vibrate_oneshot_parcel(
+            uid,
+            0,
+            package,
+            duration_ms,
+            amplitude,
+            force,
+            "termux-vibrate",
+            token,
+        )
+        .map_err(BinderError::Protocol)?;
+        let reply = self.transact_raw(vibrator, VIBRATOR_VIBRATE_TX, TF_ACCEPT_FDS, &parcel)?;
+        let res = self.check_no_exception(&reply);
+        self.defer_or_free_buffer(reply.data_buffer);
+        res
+    }
+
+    pub fn vibrator_cancel(
+        &self,
+        vibrator: ServiceHandle,
+        usage_filter: i32,
+        token: u64,
+    ) -> Result<(), BinderError> {
+        let parcel =
+            build_vibrator_cancel_parcel(usage_filter, token).map_err(BinderError::Protocol)?;
+        let reply =
+            self.transact_raw(vibrator, VIBRATOR_CANCEL_VIBRATE_TX, TF_ACCEPT_FDS, &parcel)?;
+        let res = self.check_no_exception(&reply);
+        self.defer_or_free_buffer(reply.data_buffer);
         res
     }
 
@@ -966,6 +1238,9 @@ struct CachedSession {
     activity: Option<ServiceHandle>,
     clipboard: Option<ServiceHandle>,
     power: Option<ServiceHandle>,
+    audio: Option<ServiceHandle>,
+    display: Option<ServiceHandle>,
+    vibrator_manager: Option<ServiceHandle>,
 }
 
 impl CachedSession {
@@ -975,6 +1250,9 @@ impl CachedSession {
             activity: None,
             clipboard: None,
             power: None,
+            audio: None,
+            display: None,
+            vibrator_manager: None,
         })
     }
 
@@ -1004,6 +1282,33 @@ impl CachedSession {
         self.power = Some(h);
         Ok(h)
     }
+
+    fn audio(&mut self) -> Result<ServiceHandle, BinderError> {
+        if let Some(h) = self.audio {
+            return Ok(h);
+        }
+        let h = self.client.check_service("audio")?;
+        self.audio = Some(h);
+        Ok(h)
+    }
+
+    fn display(&mut self) -> Result<ServiceHandle, BinderError> {
+        if let Some(h) = self.display {
+            return Ok(h);
+        }
+        let h = self.client.check_service("display")?;
+        self.display = Some(h);
+        Ok(h)
+    }
+
+    fn vibrator_manager(&mut self) -> Result<ServiceHandle, BinderError> {
+        if let Some(h) = self.vibrator_manager {
+            return Ok(h);
+        }
+        let h = self.client.check_service("vibrator_manager")?;
+        self.vibrator_manager = Some(h);
+        Ok(h)
+    }
 }
 
 impl Drop for CachedSession {
@@ -1012,6 +1317,9 @@ impl Drop for CachedSession {
             self.activity = None;
             self.clipboard = None;
             self.power = None;
+            self.audio = None;
+            self.display = None;
+            self.vibrator_manager = None;
             return;
         }
         if let Some(h) = self.activity.take() {
@@ -1021,6 +1329,15 @@ impl Drop for CachedSession {
             self.client.release_handle(h);
         }
         if let Some(h) = self.power.take() {
+            self.client.release_handle(h);
+        }
+        if let Some(h) = self.audio.take() {
+            self.client.release_handle(h);
+        }
+        if let Some(h) = self.display.take() {
+            self.client.release_handle(h);
+        }
+        if let Some(h) = self.vibrator_manager.take() {
             self.client.release_handle(h);
         }
     }
@@ -1072,6 +1389,10 @@ fn wake_lock_token() -> u64 {
     u64::try_from((&raw const WAKE_LOCK_TOKEN_ANCHOR).addr()).unwrap_or(1)
 }
 
+fn vibrator_token() -> u64 {
+    u64::try_from((&raw const VIBRATOR_TOKEN_ANCHOR).addr()).unwrap_or(2)
+}
+
 pub fn shell_activity_native(args: &[&str]) -> Result<(), BinderError> {
     with_session(|session| {
         let handle = session.activity()?;
@@ -1115,17 +1436,146 @@ pub fn wake_lock_release_native() -> Result<(), BinderError> {
     })
 }
 
+pub fn audio_get_stream_volume_native(stream: i32) -> Result<i32, BinderError> {
+    with_session(|session| {
+        let handle = session.audio()?;
+        session.client.audio_get_stream_volume(handle, stream)
+    })
+}
+
+pub fn audio_get_stream_min_volume_native(stream: i32) -> Result<i32, BinderError> {
+    with_session(|session| {
+        let handle = session.audio()?;
+        session.client.audio_get_stream_min_volume(handle, stream)
+    })
+}
+
+pub fn audio_get_stream_max_volume_native(stream: i32) -> Result<i32, BinderError> {
+    with_session(|session| {
+        let handle = session.audio()?;
+        session.client.audio_get_stream_max_volume(handle, stream)
+    })
+}
+
+pub fn audio_is_stream_mute_native(stream: i32) -> Result<bool, BinderError> {
+    with_session(|session| {
+        let handle = session.audio()?;
+        session.client.audio_is_stream_mute(handle, stream)
+    })
+}
+
+pub fn audio_get_ringer_mode_native() -> Result<i32, BinderError> {
+    with_session(|session| {
+        let handle = session.audio()?;
+        session.client.audio_get_ringer_mode(handle)
+    })
+}
+
+pub fn audio_set_stream_volume_native(
+    stream: i32,
+    index: i32,
+    flags: i32,
+    package: &str,
+) -> Result<(), BinderError> {
+    with_session(|session| {
+        let handle = session.audio()?;
+        session
+            .client
+            .audio_set_stream_volume(handle, stream, index, flags, package)
+    })
+}
+
+pub fn display_get_ids_native(include_disabled: bool) -> Result<Vec<i32>, BinderError> {
+    with_session(|session| {
+        let handle = session.display()?;
+        session.client.display_get_ids(handle, include_disabled)
+    })
+}
+
+pub fn display_get_stable_size_native() -> Result<Option<(i32, i32)>, BinderError> {
+    with_session(|session| {
+        let handle = session.display()?;
+        session.client.display_get_stable_size(handle)
+    })
+}
+
+pub fn display_get_brightness_native(display_id: i32) -> Result<f32, BinderError> {
+    with_session(|session| {
+        let handle = session.display()?;
+        session.client.display_get_brightness(handle, display_id)
+    })
+}
+
+pub fn display_set_brightness_native(display_id: i32, brightness: f32) -> Result<(), BinderError> {
+    with_session(|session| {
+        let handle = session.display()?;
+        session
+            .client
+            .display_set_brightness(handle, display_id, brightness)
+    })
+}
+
+pub fn vibrator_get_ids_native() -> Result<Vec<i32>, BinderError> {
+    with_session(|session| {
+        let handle = session.vibrator_manager()?;
+        session.client.vibrator_get_ids(handle)
+    })
+}
+
+pub fn vibrator_get_capabilities_native() -> Result<i32, BinderError> {
+    with_session(|session| {
+        let handle = session.vibrator_manager()?;
+        session.client.vibrator_get_capabilities(handle)
+    })
+}
+
+pub fn vibrator_is_vibrating_native(vibrator_id: i32) -> Result<bool, BinderError> {
+    with_session(|session| {
+        let handle = session.vibrator_manager()?;
+        session.client.vibrator_is_vibrating(handle, vibrator_id)
+    })
+}
+
+pub fn vibrator_vibrate_oneshot_native(
+    duration_ms: i32,
+    amplitude: Option<u8>,
+    force: bool,
+    package: &str,
+) -> Result<(), BinderError> {
+    let token = vibrator_token();
+    with_session(|session| {
+        let handle = session.vibrator_manager()?;
+        session.client.vibrator_vibrate_oneshot(
+            handle,
+            duration_ms,
+            amplitude,
+            force,
+            package,
+            token,
+        )
+    })
+}
+
+pub fn vibrator_cancel_native(usage_filter: i32) -> Result<(), BinderError> {
+    let token = vibrator_token();
+    with_session(|session| {
+        let handle = session.vibrator_manager()?;
+        session.client.vibrator_cancel(handle, usage_filter, token)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        O_CLOEXEC, O_NONBLOCK, O_RDWR, fill_random_native, sys_close, sys_getpid, sys_openat,
-        sys_pipe2, sys_read,
+        O_CLOEXEC, O_NONBLOCK, O_RDWR, fill_random_native, sys_close, sys_getpid, sys_getuid,
+        sys_openat, sys_pipe2, sys_read,
     };
 
     #[test]
-    fn raw_getpid_matches_std_process_id() {
+    fn raw_getpid_and_getuid_return_valid_ids() {
         let expected = i32::try_from(std::process::id()).expect("pid fits i32");
         assert_eq!(sys_getpid(), expected);
+        assert!(sys_getuid() >= 0);
     }
 
     #[test]

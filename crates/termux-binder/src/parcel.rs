@@ -17,6 +17,46 @@ pub const POWER_ACQUIRE_WAKE_LOCK_TX: u32 = 1;
 pub const POWER_RELEASE_WAKE_LOCK_TX: u32 = 3;
 pub const PARTIAL_WAKE_LOCK: i32 = 1;
 
+pub const AUDIO_IFACE: &str = "android.media.IAudioService";
+pub const AUDIO_ADJUST_STREAM_VOLUME_TX: u32 = 13;
+pub const AUDIO_SET_STREAM_VOLUME_TX: u32 = 15;
+pub const AUDIO_IS_STREAM_MUTE_TX: u32 = 23;
+pub const AUDIO_GET_STREAM_VOLUME_TX: u32 = 27;
+pub const AUDIO_GET_STREAM_MIN_VOLUME_TX: u32 = 28;
+pub const AUDIO_GET_STREAM_MAX_VOLUME_TX: u32 = 29;
+pub const AUDIO_GET_RINGER_MODE_EXTERNAL_TX: u32 = 55;
+
+pub const AUDIO_STREAM_VOICE_CALL: i32 = 0;
+pub const AUDIO_STREAM_SYSTEM: i32 = 1;
+pub const AUDIO_STREAM_RING: i32 = 2;
+pub const AUDIO_STREAM_MUSIC: i32 = 3;
+pub const AUDIO_STREAM_ALARM: i32 = 4;
+pub const AUDIO_STREAM_NOTIFICATION: i32 = 5;
+
+pub const DISPLAY_IFACE: &str = "android.hardware.display.IDisplayManager";
+pub const DISPLAY_GET_DISPLAY_IDS_TX: u32 = 2;
+pub const DISPLAY_GET_STABLE_DISPLAY_SIZE_TX: u32 = 26;
+pub const DISPLAY_SET_BRIGHTNESS_TX: u32 = 37;
+pub const DISPLAY_GET_BRIGHTNESS_TX: u32 = 39;
+pub const DISPLAY_GET_BRIGHTNESS_INFO_TX: u32 = 43;
+
+pub const VIBRATOR_IFACE: &str = "android.os.IVibratorManagerService";
+pub const VIBRATOR_GET_IDS_TX: u32 = 1;
+pub const VIBRATOR_GET_CAPABILITIES_TX: u32 = 2;
+pub const VIBRATOR_IS_VIBRATING_TX: u32 = 4;
+pub const VIBRATOR_VIBRATE_TX: u32 = 8;
+pub const VIBRATOR_CANCEL_VIBRATE_TX: u32 = 9;
+
+pub const VIBRATION_USAGE_UNKNOWN: i32 = 0;
+pub const VIBRATION_USAGE_NOTIFICATION: i32 = 49;
+pub const VIBRATION_FLAG_BYPASS_INTERRUPTION_POLICY: i32 = 1;
+
+const PARCEL_VAL_PARCELABLE: i32 = 4;
+const COMBINED_VIBRATION_TOKEN_MONO: i32 = 1;
+const VIBRATION_EFFECT_TOKEN_COMPOSED: i32 = 1;
+const VIBRATION_SEGMENT_TOKEN_STEP: i32 = 3;
+const STEP_SEGMENT_CLASS: &str = "android.os.vibrator.StepSegment";
+
 pub const BINDER_TYPE_BINDER: u32 = 0x7362_2A85;
 pub const BINDER_TYPE_HANDLE: u32 = 0x7368_2A85;
 pub const BINDER_TYPE_FD: u32 = 0x6664_2A85;
@@ -125,6 +165,14 @@ impl ParcelBuf {
 
     pub fn write_i64(&mut self, value: i64) {
         self.push_bytes(&value.to_le_bytes());
+    }
+
+    pub fn write_f32(&mut self, value: f32) {
+        self.push_bytes(&value.to_bits().to_le_bytes());
+    }
+
+    pub fn write_bool(&mut self, value: bool) {
+        self.write_i32(i32::from(value));
     }
 
     pub fn write_null_string(&mut self) {
@@ -303,6 +351,34 @@ impl<'a> ParcelReader<'a> {
         ]))
     }
 
+    fn read_f32(&mut self) -> Result<f32, &'static str> {
+        Ok(f32::from_bits(self.read_u32()?))
+    }
+
+    fn read_bool(&mut self) -> Result<bool, &'static str> {
+        match self.read_i32()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err("invalid boolean value in parcel"),
+        }
+    }
+
+    fn read_i32_array(&mut self) -> Result<Vec<i32>, &'static str> {
+        let raw_len = self.read_i32()?;
+        if raw_len == -1 {
+            return Ok(Vec::new());
+        }
+        if !(0..=1024).contains(&raw_len) {
+            return Err("invalid int[] length in parcel");
+        }
+        let len = usize::try_from(raw_len).map_err(|_| "int[] length overflow")?;
+        let mut out = Vec::with_capacity(len);
+        for _ in 0..len {
+            out.push(self.read_i32()?);
+        }
+        Ok(out)
+    }
+
     fn read_string8(&mut self) -> Result<Option<&'a str>, &'static str> {
         let raw_len = self.read_i32()?;
         if raw_len == -1 {
@@ -375,15 +451,11 @@ pub fn build_get_primary_clip_parcel(
     Ok(p)
 }
 
-/// Builds an `IClipboard::setPrimaryClip(ClipData, pkg, null, userId, 0)` request parcel
-/// matching Android 17's `ClipDescription` + `ClipData` wire layout.
-///
-/// # Errors
-/// Returns an error if `text` or `package` exceeds parcel string limits.
-pub fn build_set_primary_clip_parcel(
+fn build_set_primary_clip_parcel_inner(
     text: &str,
     package: &str,
     user_id: i32,
+    include_oneui_calling_fields: bool,
 ) -> Result<ParcelBuf, &'static str> {
     let mut p = ParcelBuf::new();
     p.write_interface_token(CLIPBOARD_IFACE)?;
@@ -408,16 +480,45 @@ pub fn build_set_primary_clip_parcel(
     p.write_i32(0); // mIntent = null
     p.write_i32(0); // mIntentSender = null
     p.write_i32(0); // mUri = null
-    p.write_i32(0); // mTextLinks = null
-    p.write_i32(0); // mTokenVerificationEnabled = false
-    p.write_i32(-10_000); // mCallingUserId = USER_NULL
-    p.write_null_string(); // mCallingPackageName = null
+    p.write_i32(0); // mActivityInfo / mTextLinks = null
+    p.write_i32(0); // mTextLinks / mTokenVerificationEnabled = null/false
+    if include_oneui_calling_fields {
+        // Samsung One UI extends ClipData.Item with caller metadata fields.
+        p.write_i32(-10_000); // mCallingUserId = USER_NULL
+        p.write_null_string(); // mCallingPackageName = null
+    }
     // Trailing IClipboard::setPrimaryClip parameters
     p.write_string16(package)?;
     p.write_null_string(); // attributionTag = null
     p.write_i32(user_id);
     p.write_i32(0); // deviceId = DEVICE_ID_DEFAULT
     Ok(p)
+}
+
+/// Builds an `IClipboard::setPrimaryClip(ClipData, pkg, null, userId, 0)` request parcel
+/// matching Samsung One UI / Android 17's `ClipDescription` + `ClipData` wire layout.
+///
+/// # Errors
+/// Returns an error if `text` or `package` exceeds parcel string limits.
+pub fn build_set_primary_clip_parcel(
+    text: &str,
+    package: &str,
+    user_id: i32,
+) -> Result<ParcelBuf, &'static str> {
+    build_set_primary_clip_parcel_inner(text, package, user_id, true)
+}
+
+/// Builds an AOSP Android 17 `IClipboard::setPrimaryClip` request parcel (without One UI's
+/// trailing `mCallingUserId` / `mCallingPackageName` fields).
+///
+/// # Errors
+/// Returns an error if `text` or `package` exceeds parcel string limits.
+pub fn build_set_primary_clip_parcel_aosp(
+    text: &str,
+    package: &str,
+    user_id: i32,
+) -> Result<ParcelBuf, &'static str> {
+    build_set_primary_clip_parcel_inner(text, package, user_id, false)
 }
 
 /// Decodes the plain-text payload of `Item[0]` from an `IClipboard::getPrimaryClip` reply parcel.
@@ -518,6 +619,264 @@ pub fn build_release_wake_lock_parcel(token: u64) -> Result<ParcelBuf, &'static 
     Ok(p)
 }
 
+/// Builds an `IAudioService` request parcel taking a single `int streamType` argument
+/// (`getStreamVolume`, `getStreamMinVolume`, `getStreamMaxVolume`, `isStreamMute`).
+///
+/// # Errors
+/// Returns an error if the interface token cannot be encoded.
+pub fn build_audio_stream_query_parcel(stream: i32) -> Result<ParcelBuf, &'static str> {
+    let mut p = ParcelBuf::new();
+    p.write_interface_token(AUDIO_IFACE)?;
+    p.write_i32(stream);
+    Ok(p)
+}
+
+/// Builds an `IAudioService::setStreamVolume(streamType, index, flags, callingPackage)` parcel.
+///
+/// # Errors
+/// Returns an error if `package` cannot be encoded as `String16`.
+pub fn build_audio_set_stream_volume_parcel(
+    stream: i32,
+    index: i32,
+    flags: i32,
+    package: &str,
+) -> Result<ParcelBuf, &'static str> {
+    let mut p = ParcelBuf::new();
+    p.write_interface_token(AUDIO_IFACE)?;
+    p.write_i32(stream);
+    p.write_i32(index);
+    p.write_i32(flags);
+    p.write_string16(package)?;
+    Ok(p)
+}
+
+/// Builds a 0-argument `IAudioService` request parcel (e.g. `getRingerModeExternal`).
+///
+/// # Errors
+/// Returns an error if the interface token cannot be encoded.
+pub fn build_audio_empty_parcel() -> Result<ParcelBuf, &'static str> {
+    let mut p = ParcelBuf::new();
+    p.write_interface_token(AUDIO_IFACE)?;
+    Ok(p)
+}
+
+/// Builds an `IDisplayManager::getDisplayIds(includeDisabled)` request parcel.
+///
+/// # Errors
+/// Returns an error if the interface token cannot be encoded.
+pub fn build_display_get_ids_parcel(include_disabled: bool) -> Result<ParcelBuf, &'static str> {
+    let mut p = ParcelBuf::new();
+    p.write_interface_token(DISPLAY_IFACE)?;
+    p.write_bool(include_disabled);
+    Ok(p)
+}
+
+/// Builds an `IDisplayManager::getStableDisplaySize()` request parcel.
+///
+/// # Errors
+/// Returns an error if the interface token cannot be encoded.
+pub fn build_display_get_stable_size_parcel() -> Result<ParcelBuf, &'static str> {
+    let mut p = ParcelBuf::new();
+    p.write_interface_token(DISPLAY_IFACE)?;
+    Ok(p)
+}
+
+/// Builds an `IDisplayManager::getBrightness(displayId)` / `getBrightnessInfo(displayId)` parcel.
+///
+/// # Errors
+/// Returns an error if the interface token cannot be encoded.
+pub fn build_display_id_parcel(display_id: i32) -> Result<ParcelBuf, &'static str> {
+    let mut p = ParcelBuf::new();
+    p.write_interface_token(DISPLAY_IFACE)?;
+    p.write_i32(display_id);
+    Ok(p)
+}
+
+/// Builds an `IDisplayManager::setBrightness(displayId, brightness)` request parcel.
+///
+/// # Errors
+/// Returns an error if `brightness` is NaN or outside `0.0..=1.0`.
+pub fn build_display_set_brightness_parcel(
+    display_id: i32,
+    brightness: f32,
+) -> Result<ParcelBuf, &'static str> {
+    if !brightness.is_finite() || !(0.0..=1.0).contains(&brightness) {
+        return Err("display brightness must be finite and within 0.0..=1.0");
+    }
+    let mut p = ParcelBuf::new();
+    p.write_interface_token(DISPLAY_IFACE)?;
+    p.write_i32(display_id);
+    p.write_f32(brightness);
+    Ok(p)
+}
+
+/// Builds a 0-argument `IVibratorManagerService` request parcel (`getVibratorIds`, `getCapabilities`).
+///
+/// # Errors
+/// Returns an error if the interface token cannot be encoded.
+pub fn build_vibrator_empty_parcel() -> Result<ParcelBuf, &'static str> {
+    let mut p = ParcelBuf::new();
+    p.write_interface_token(VIBRATOR_IFACE)?;
+    Ok(p)
+}
+
+/// Builds an `IVibratorManagerService::isVibrating(vibratorId)` request parcel.
+///
+/// # Errors
+/// Returns an error if the interface token cannot be encoded.
+pub fn build_vibrator_is_vibrating_parcel(vibrator_id: i32) -> Result<ParcelBuf, &'static str> {
+    let mut p = ParcelBuf::new();
+    p.write_interface_token(VIBRATOR_IFACE)?;
+    p.write_i32(vibrator_id);
+    Ok(p)
+}
+
+/// Builds an Android 17 (API 37) `IVibratorManagerService::vibrate(...)` request parcel
+/// encoding `CombinedVibration.Mono(VibrationEffect.Composed([StepSegment]))` and
+/// `VibrationAttributes`.
+///
+/// Android 17 `StepSegment` encodes `(token=3, amplitude: f32, duration_ms: i32, start_time_ms: i64)`
+/// (omitting `mFrequencyHz` present on earlier Android releases).
+///
+/// # Errors
+/// Returns an error if `duration_ms <= 0`, `amplitude == Some(0)`, `token == 0`, or string encoding fails.
+#[allow(clippy::too_many_arguments)]
+pub fn build_vibrator_vibrate_oneshot_parcel(
+    uid: i32,
+    display_id: i32,
+    package: &str,
+    duration_ms: i32,
+    amplitude: Option<u8>,
+    force: bool,
+    reason: &str,
+    token: u64,
+) -> Result<ParcelBuf, &'static str> {
+    if duration_ms <= 0 {
+        return Err("vibration duration must be positive");
+    }
+    let amp_f32 = match amplitude {
+        None => -1.0_f32,
+        Some(0) => return Err("vibration amplitude must be 1..=255 or default"),
+        Some(v) => f32::from(v) / 255.0_f32,
+    };
+    let mut p = ParcelBuf::new();
+    p.write_interface_token(VIBRATOR_IFACE)?;
+    p.write_i32(uid);
+    p.write_i32(display_id);
+    p.write_string16(package)?;
+    // writeTypedObject(CombinedVibration.Mono, 0)
+    p.write_i32(1);
+    p.write_i32(COMBINED_VIBRATION_TOKEN_MONO);
+    // VibrationEffect.Composed
+    p.write_i32(VIBRATION_EFFECT_TOKEN_COMPOSED);
+    // Parcel.writeList([StepSegment]): Android 13+ Parcel.writeValue length-prefixes VAL_PARCELABLE.
+    let mut seg = ParcelBuf::new();
+    seg.write_string16(STEP_SEGMENT_CLASS)?;
+    seg.write_i32(VIBRATION_SEGMENT_TOKEN_STEP);
+    seg.write_f32(amp_f32);
+    seg.write_i32(duration_ms);
+    seg.write_i64(-1); // StepSegment.startTimeMillis = -1
+    let seg_len = i32::try_from(seg.data().len()).map_err(|_| "StepSegment parcel overflow")?;
+
+    p.write_i32(1); // list size = 1
+    p.write_i32(PARCEL_VAL_PARCELABLE);
+    p.write_i32(seg_len);
+    p.push_bytes(seg.data());
+    p.write_i32(-1); // Composed.mRepeatIndex = -1
+    // writeTypedObject(VibrationAttributes, 0)
+    p.write_i32(1);
+    p.write_i32(VIBRATION_USAGE_NOTIFICATION);
+    p.write_i32(0); // mOriginalAudioUsage = USAGE_UNKNOWN
+    p.write_i32(if force {
+        VIBRATION_FLAG_BYPASS_INTERRUPTION_POLICY
+    } else {
+        0
+    });
+    // reason + IBinder token
+    p.write_string16(reason)?;
+    p.write_local_binder(token, BINDER_STABILITY_SYSTEM)?;
+    Ok(p)
+}
+
+/// Builds an `IVibratorManagerService::cancelVibrate(usageFilter, token)` request parcel.
+///
+/// # Errors
+/// Returns an error if `token` is zero.
+pub fn build_vibrator_cancel_parcel(
+    usage_filter: i32,
+    token: u64,
+) -> Result<ParcelBuf, &'static str> {
+    let mut p = ParcelBuf::new();
+    p.write_interface_token(VIBRATOR_IFACE)?;
+    p.write_i32(usage_filter);
+    p.write_local_binder(token, BINDER_STABILITY_SYSTEM)?;
+    Ok(p)
+}
+
+/// Decodes a `NoException + i32` reply parcel.
+///
+/// # Errors
+/// Returns an error if the reply is truncated or carries a non-zero Binder exception header.
+pub fn decode_i32_reply(buf: &[u8]) -> Result<i32, &'static str> {
+    let mut r = ParcelReader::new(buf);
+    if r.read_i32()? != 0 {
+        return Err("binder reply carried remote exception");
+    }
+    r.read_i32()
+}
+
+/// Decodes a `NoException + bool` (`0`/`1`) reply parcel.
+///
+/// # Errors
+/// Returns an error if the reply is truncated, non-boolean, or carries a remote exception.
+pub fn decode_bool_reply(buf: &[u8]) -> Result<bool, &'static str> {
+    let mut r = ParcelReader::new(buf);
+    if r.read_i32()? != 0 {
+        return Err("binder reply carried remote exception");
+    }
+    r.read_bool()
+}
+
+/// Decodes a `NoException + f32` reply parcel.
+///
+/// # Errors
+/// Returns an error if the reply is truncated or carries a remote exception.
+pub fn decode_f32_reply(buf: &[u8]) -> Result<f32, &'static str> {
+    let mut r = ParcelReader::new(buf);
+    if r.read_i32()? != 0 {
+        return Err("binder reply carried remote exception");
+    }
+    r.read_f32()
+}
+
+/// Decodes a `NoException + int[]` reply parcel.
+///
+/// # Errors
+/// Returns an error if the reply is truncated, out of bounds, or carries a remote exception.
+pub fn decode_i32_array_reply(buf: &[u8]) -> Result<Vec<i32>, &'static str> {
+    let mut r = ParcelReader::new(buf);
+    if r.read_i32()? != 0 {
+        return Err("binder reply carried remote exception");
+    }
+    r.read_i32_array()
+}
+
+/// Decodes a `NoException + typed android.graphics.Point` reply parcel (`(x, y)`).
+///
+/// # Errors
+/// Returns an error if the reply is truncated, invalid, or carries a remote exception.
+pub fn decode_point_reply(buf: &[u8]) -> Result<Option<(i32, i32)>, &'static str> {
+    let mut r = ParcelReader::new(buf);
+    if r.read_i32()? != 0 {
+        return Err("binder reply carried remote exception");
+    }
+    match r.read_i32()? {
+        0 => Ok(None),
+        1 => Ok(Some((r.read_i32()?, r.read_i32()?))),
+        _ => Err("unexpected Point presence flag"),
+    }
+}
+
 /// Decodes a `UTF-16LE` `String16` from the beginning of a Binder reply parcel.
 ///
 /// # Errors
@@ -598,10 +957,15 @@ pub fn classify_shell_output(raw: &[u8]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        BINDER_TYPE_BINDER, BINDER_TYPE_FD, BINDER_TYPE_HANDLE, BUNDLE_MAGIC, ParcelBuf,
-        SYS_PARCEL_HEADER, build_acquire_wake_lock_parcel, build_release_wake_lock_parcel,
-        build_set_primary_clip_parcel, classify_shell_output, decode_clip_data_text,
-        decode_string16, extract_handles,
+        AUDIO_STREAM_MUSIC, BINDER_TYPE_BINDER, BINDER_TYPE_FD, BINDER_TYPE_HANDLE, BUNDLE_MAGIC,
+        ParcelBuf, SYS_PARCEL_HEADER, build_acquire_wake_lock_parcel,
+        build_audio_set_stream_volume_parcel, build_audio_stream_query_parcel,
+        build_display_get_ids_parcel, build_display_set_brightness_parcel,
+        build_release_wake_lock_parcel, build_set_primary_clip_parcel,
+        build_set_primary_clip_parcel_aosp, build_vibrator_cancel_parcel,
+        build_vibrator_vibrate_oneshot_parcel, classify_shell_output, decode_bool_reply,
+        decode_clip_data_text, decode_f32_reply, decode_i32_array_reply, decode_i32_reply,
+        decode_point_reply, decode_string16, extract_handles,
     };
 
     #[test]
@@ -736,5 +1100,136 @@ mod tests {
         assert!(classify_shell_output(b"Broadcast completed: result=0\n").is_ok());
         assert!(classify_shell_output(b"Unknown command: bad-subcmd\n").is_err());
         assert!(classify_shell_output(b"Error: Not found; no service started.\n").is_err());
+    }
+
+    #[test]
+    fn set_primary_clip_aosp_omits_oneui_caller_fields() {
+        let oneui = build_set_primary_clip_parcel("hi", "com.termux", 0).expect("oneui");
+        let aosp = build_set_primary_clip_parcel_aosp("hi", "com.termux", 0).expect("aosp");
+        assert_eq!(oneui.data().len() - aosp.data().len(), 8);
+    }
+
+    #[test]
+    fn audio_display_and_vibrator_parcels_encode_and_decode_strictly() {
+        let q = build_audio_stream_query_parcel(AUDIO_STREAM_MUSIC).expect("audio query");
+        assert!(q.heap.is_none());
+        assert_eq!(
+            &q.data()[q.data().len() - 4..],
+            &AUDIO_STREAM_MUSIC.to_le_bytes()
+        );
+
+        let set_vol = build_audio_set_stream_volume_parcel(AUDIO_STREAM_MUSIC, 7, 0, "com.termux")
+            .expect("audio set");
+        assert!(set_vol.heap.is_none());
+
+        let disp_ids = build_display_get_ids_parcel(false).expect("display ids");
+        assert_eq!(
+            &disp_ids.data()[disp_ids.data().len() - 4..],
+            &0_i32.to_le_bytes()
+        );
+
+        let bright = build_display_set_brightness_parcel(0, 0.5).expect("display brightness");
+        assert_eq!(
+            &bright.data()[bright.data().len() - 4..],
+            &0.5_f32.to_bits().to_le_bytes()
+        );
+        assert!(build_display_set_brightness_parcel(0, 1.5).is_err());
+        assert!(build_display_set_brightness_parcel(0, f32::NAN).is_err());
+
+        let vib = build_vibrator_vibrate_oneshot_parcel(
+            2000,
+            0,
+            "com.android.shell",
+            250,
+            Some(128),
+            true,
+            "termux-vibrate",
+            0x5678,
+        )
+        .expect("vibrate parcel");
+        assert_eq!(vib.offsets().len(), 1);
+        let off = usize::try_from(vib.offsets()[0]).expect("offset");
+        assert_eq!(
+            u32::from_le_bytes([
+                vib.data()[off],
+                vib.data()[off + 1],
+                vib.data()[off + 2],
+                vib.data()[off + 3],
+            ]),
+            BINDER_TYPE_BINDER
+        );
+        assert!(
+            build_vibrator_vibrate_oneshot_parcel(
+                2000,
+                0,
+                "com.termux",
+                0,
+                None,
+                false,
+                "r",
+                0x5678
+            )
+            .is_err()
+        );
+        assert!(
+            build_vibrator_vibrate_oneshot_parcel(
+                2000,
+                0,
+                "com.termux",
+                100,
+                Some(0),
+                false,
+                "r",
+                0x5678
+            )
+            .is_err()
+        );
+
+        let cancel = build_vibrator_cancel_parcel(-1, 0x5678).expect("cancel parcel");
+        assert_eq!(cancel.offsets().len(), 1);
+        assert!(build_vibrator_cancel_parcel(-1, 0).is_err());
+    }
+
+    #[test]
+    fn primitive_and_point_reply_decoders_validate_wire_bounds() {
+        let mut int_parcel = ParcelBuf::new();
+        int_parcel.write_i32(0);
+        int_parcel.write_i32(15);
+        assert_eq!(decode_i32_reply(int_parcel.data()), Ok(15));
+
+        let mut bool_parcel = ParcelBuf::new();
+        bool_parcel.write_i32(0);
+        bool_parcel.write_bool(true);
+        assert_eq!(decode_bool_reply(bool_parcel.data()), Ok(true));
+
+        let mut float_parcel = ParcelBuf::new();
+        float_parcel.write_i32(0);
+        float_parcel.write_f32(0.397_637_78);
+        assert_eq!(
+            decode_f32_reply(float_parcel.data()).map(f32::to_bits),
+            Ok(0.397_637_78_f32.to_bits())
+        );
+
+        let mut arr_parcel = ParcelBuf::new();
+        arr_parcel.write_i32(0);
+        arr_parcel.write_i32(2);
+        arr_parcel.write_i32(0);
+        arr_parcel.write_i32(1);
+        assert_eq!(decode_i32_array_reply(arr_parcel.data()), Ok(vec![0, 1]));
+
+        let mut point_parcel = ParcelBuf::new();
+        point_parcel.write_i32(0);
+        point_parcel.write_i32(1);
+        point_parcel.write_i32(1080);
+        point_parcel.write_i32(2400);
+        assert_eq!(
+            decode_point_reply(point_parcel.data()),
+            Ok(Some((1080, 2400)))
+        );
+
+        let mut null_point = ParcelBuf::new();
+        null_point.write_i32(0);
+        null_point.write_i32(0);
+        assert_eq!(decode_point_reply(null_point.data()), Ok(None));
     }
 }

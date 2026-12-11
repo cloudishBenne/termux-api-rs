@@ -31,6 +31,32 @@ pub struct ParcelReply {
     pub handles: Vec<ServiceHandle>,
 }
 
+/// Read-only `android.media.IAudioService` liveness & wire-compatibility snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioProbe {
+    pub interface: String,
+    pub music_volume: i32,
+    pub music_max: i32,
+    pub ringer_mode: i32,
+}
+
+/// Read-only `android.hardware.display.IDisplayManager` liveness & wire-compatibility snapshot.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DisplayProbe {
+    pub interface: String,
+    pub display_ids: Vec<i32>,
+    pub stable_size: Option<(i32, i32)>,
+    pub brightness: Option<f32>,
+}
+
+/// Read-only `android.os.IVibratorManagerService` liveness & wire-compatibility snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VibratorProbe {
+    pub interface: String,
+    pub vibrator_ids: Vec<i32>,
+    pub capabilities: i32,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BinderError {
     Unsupported,
@@ -308,6 +334,425 @@ impl BinderClient {
             let _ = handle;
         }
     }
+
+    /// Reads the current volume index of `stream` via `IAudioService::getStreamVolume`.
+    ///
+    /// # Errors
+    /// Returns [`BinderError`] on transport failure, remote exception, or wire error.
+    pub fn audio_get_stream_volume(
+        &self,
+        audio: ServiceHandle,
+        stream: i32,
+    ) -> Result<i32, BinderError> {
+        #[cfg(all(
+            any(target_arch = "aarch64", target_arch = "x86_64"),
+            any(target_os = "android", target_os = "linux")
+        ))]
+        {
+            self.inner.audio_get_stream_volume(audio, stream)
+        }
+        #[cfg(not(all(
+            any(target_arch = "aarch64", target_arch = "x86_64"),
+            any(target_os = "android", target_os = "linux")
+        )))]
+        {
+            let _ = (audio, stream);
+            Err(BinderError::Unsupported)
+        }
+    }
+
+    /// Reads the minimum volume index of `stream` via `IAudioService::getStreamMinVolume`.
+    ///
+    /// # Errors
+    /// Returns [`BinderError`] on transport failure, remote exception, or wire error.
+    pub fn audio_get_stream_min_volume(
+        &self,
+        audio: ServiceHandle,
+        stream: i32,
+    ) -> Result<i32, BinderError> {
+        #[cfg(all(
+            any(target_arch = "aarch64", target_arch = "x86_64"),
+            any(target_os = "android", target_os = "linux")
+        ))]
+        {
+            self.inner.audio_get_stream_min_volume(audio, stream)
+        }
+        #[cfg(not(all(
+            any(target_arch = "aarch64", target_arch = "x86_64"),
+            any(target_os = "android", target_os = "linux")
+        )))]
+        {
+            let _ = (audio, stream);
+            Err(BinderError::Unsupported)
+        }
+    }
+
+    /// Reads the maximum volume index of `stream` via `IAudioService::getStreamMaxVolume`.
+    ///
+    /// # Errors
+    /// Returns [`BinderError`] on transport failure, remote exception, or wire error.
+    pub fn audio_get_stream_max_volume(
+        &self,
+        audio: ServiceHandle,
+        stream: i32,
+    ) -> Result<i32, BinderError> {
+        #[cfg(all(
+            any(target_arch = "aarch64", target_arch = "x86_64"),
+            any(target_os = "android", target_os = "linux")
+        ))]
+        {
+            self.inner.audio_get_stream_max_volume(audio, stream)
+        }
+        #[cfg(not(all(
+            any(target_arch = "aarch64", target_arch = "x86_64"),
+            any(target_os = "android", target_os = "linux")
+        )))]
+        {
+            let _ = (audio, stream);
+            Err(BinderError::Unsupported)
+        }
+    }
+
+    /// Checks whether `stream` is muted via `IAudioService::isStreamMute`.
+    ///
+    /// # Errors
+    /// Returns [`BinderError`] on transport failure, remote exception, or wire error.
+    pub fn audio_is_stream_mute(
+        &self,
+        audio: ServiceHandle,
+        stream: i32,
+    ) -> Result<bool, BinderError> {
+        #[cfg(all(
+            any(target_arch = "aarch64", target_arch = "x86_64"),
+            any(target_os = "android", target_os = "linux")
+        ))]
+        {
+            self.inner.audio_is_stream_mute(audio, stream)
+        }
+        #[cfg(not(all(
+            any(target_arch = "aarch64", target_arch = "x86_64"),
+            any(target_os = "android", target_os = "linux")
+        )))]
+        {
+            let _ = (audio, stream);
+            Err(BinderError::Unsupported)
+        }
+    }
+
+    /// Reads the external ringer mode via `IAudioService::getRingerModeExternal`.
+    ///
+    /// # Errors
+    /// Returns [`BinderError`] on transport failure, remote exception, or wire error.
+    pub fn audio_get_ringer_mode(&self, audio: ServiceHandle) -> Result<i32, BinderError> {
+        #[cfg(all(
+            any(target_arch = "aarch64", target_arch = "x86_64"),
+            any(target_os = "android", target_os = "linux")
+        ))]
+        {
+            self.inner.audio_get_ringer_mode(audio)
+        }
+        #[cfg(not(all(
+            any(target_arch = "aarch64", target_arch = "x86_64"),
+            any(target_os = "android", target_os = "linux")
+        )))]
+        {
+            let _ = audio;
+            Err(BinderError::Unsupported)
+        }
+    }
+
+    /// Sets volume for `stream` via `IAudioService::setStreamVolume`.
+    ///
+    /// # Errors
+    /// Returns [`BinderError`] on transport failure or remote exception.
+    pub fn audio_set_stream_volume(
+        &self,
+        audio: ServiceHandle,
+        stream: i32,
+        index: i32,
+        flags: i32,
+        package: &str,
+    ) -> Result<(), BinderError> {
+        #[cfg(all(
+            any(target_arch = "aarch64", target_arch = "x86_64"),
+            any(target_os = "android", target_os = "linux")
+        ))]
+        {
+            self.inner
+                .audio_set_stream_volume(audio, stream, index, flags, package)
+        }
+        #[cfg(not(all(
+            any(target_arch = "aarch64", target_arch = "x86_64"),
+            any(target_os = "android", target_os = "linux")
+        )))]
+        {
+            let _ = (audio, stream, index, flags, package);
+            Err(BinderError::Unsupported)
+        }
+    }
+
+    /// Lists display IDs via `IDisplayManager::getDisplayIds`.
+    ///
+    /// # Errors
+    /// Returns [`BinderError`] on transport failure, remote exception, or wire error.
+    pub fn display_get_ids(
+        &self,
+        display: ServiceHandle,
+        include_disabled: bool,
+    ) -> Result<Vec<i32>, BinderError> {
+        #[cfg(all(
+            any(target_arch = "aarch64", target_arch = "x86_64"),
+            any(target_os = "android", target_os = "linux")
+        ))]
+        {
+            self.inner.display_get_ids(display, include_disabled)
+        }
+        #[cfg(not(all(
+            any(target_arch = "aarch64", target_arch = "x86_64"),
+            any(target_os = "android", target_os = "linux")
+        )))]
+        {
+            let _ = (display, include_disabled);
+            Err(BinderError::Unsupported)
+        }
+    }
+
+    /// Reads the stable display dimensions `(width, height)` via `IDisplayManager::getStableDisplaySize`.
+    ///
+    /// # Errors
+    /// Returns [`BinderError`] on transport failure, remote exception, or wire error.
+    pub fn display_get_stable_size(
+        &self,
+        display: ServiceHandle,
+    ) -> Result<Option<(i32, i32)>, BinderError> {
+        #[cfg(all(
+            any(target_arch = "aarch64", target_arch = "x86_64"),
+            any(target_os = "android", target_os = "linux")
+        ))]
+        {
+            self.inner.display_get_stable_size(display)
+        }
+        #[cfg(not(all(
+            any(target_arch = "aarch64", target_arch = "x86_64"),
+            any(target_os = "android", target_os = "linux")
+        )))]
+        {
+            let _ = display;
+            Err(BinderError::Unsupported)
+        }
+    }
+
+    /// Reads the current brightness (`0.0..=1.0`) for `display_id` via `IDisplayManager::getBrightness`.
+    ///
+    /// # Errors
+    /// Returns [`BinderError`] on transport failure, remote exception, or wire error.
+    pub fn display_get_brightness(
+        &self,
+        display: ServiceHandle,
+        display_id: i32,
+    ) -> Result<f32, BinderError> {
+        #[cfg(all(
+            any(target_arch = "aarch64", target_arch = "x86_64"),
+            any(target_os = "android", target_os = "linux")
+        ))]
+        {
+            self.inner.display_get_brightness(display, display_id)
+        }
+        #[cfg(not(all(
+            any(target_arch = "aarch64", target_arch = "x86_64"),
+            any(target_os = "android", target_os = "linux")
+        )))]
+        {
+            let _ = (display, display_id);
+            Err(BinderError::Unsupported)
+        }
+    }
+
+    /// Sets the brightness (`0.0..=1.0`) for `display_id` via `IDisplayManager::setBrightness`.
+    ///
+    /// # Errors
+    /// Returns [`BinderError`] on invalid brightness, transport failure, or remote exception.
+    pub fn display_set_brightness(
+        &self,
+        display: ServiceHandle,
+        display_id: i32,
+        brightness: f32,
+    ) -> Result<(), BinderError> {
+        #[cfg(all(
+            any(target_arch = "aarch64", target_arch = "x86_64"),
+            any(target_os = "android", target_os = "linux")
+        ))]
+        {
+            self.inner
+                .display_set_brightness(display, display_id, brightness)
+        }
+        #[cfg(not(all(
+            any(target_arch = "aarch64", target_arch = "x86_64"),
+            any(target_os = "android", target_os = "linux")
+        )))]
+        {
+            let _ = (display, display_id, brightness);
+            Err(BinderError::Unsupported)
+        }
+    }
+
+    /// Lists vibrator IDs via `IVibratorManagerService::getVibratorIds`.
+    ///
+    /// # Errors
+    /// Returns [`BinderError`] on transport failure, remote exception, or wire error.
+    pub fn vibrator_get_ids(&self, vibrator: ServiceHandle) -> Result<Vec<i32>, BinderError> {
+        #[cfg(all(
+            any(target_arch = "aarch64", target_arch = "x86_64"),
+            any(target_os = "android", target_os = "linux")
+        ))]
+        {
+            self.inner.vibrator_get_ids(vibrator)
+        }
+        #[cfg(not(all(
+            any(target_arch = "aarch64", target_arch = "x86_64"),
+            any(target_os = "android", target_os = "linux")
+        )))]
+        {
+            let _ = vibrator;
+            Err(BinderError::Unsupported)
+        }
+    }
+
+    /// Reads vibrator manager capabilities bitmask via `IVibratorManagerService::getCapabilities`.
+    ///
+    /// # Errors
+    /// Returns [`BinderError`] on transport failure, remote exception, or wire error.
+    pub fn vibrator_get_capabilities(&self, vibrator: ServiceHandle) -> Result<i32, BinderError> {
+        #[cfg(all(
+            any(target_arch = "aarch64", target_arch = "x86_64"),
+            any(target_os = "android", target_os = "linux")
+        ))]
+        {
+            self.inner.vibrator_get_capabilities(vibrator)
+        }
+        #[cfg(not(all(
+            any(target_arch = "aarch64", target_arch = "x86_64"),
+            any(target_os = "android", target_os = "linux")
+        )))]
+        {
+            let _ = vibrator;
+            Err(BinderError::Unsupported)
+        }
+    }
+
+    /// Checks whether a vibrator is active via `IVibratorManagerService::isVibrating`.
+    ///
+    /// # Errors
+    /// Returns [`BinderError`] on transport failure, remote exception, or wire error.
+    pub fn vibrator_is_vibrating(
+        &self,
+        vibrator: ServiceHandle,
+        vibrator_id: i32,
+    ) -> Result<bool, BinderError> {
+        #[cfg(all(
+            any(target_arch = "aarch64", target_arch = "x86_64"),
+            any(target_os = "android", target_os = "linux")
+        ))]
+        {
+            self.inner.vibrator_is_vibrating(vibrator, vibrator_id)
+        }
+        #[cfg(not(all(
+            any(target_arch = "aarch64", target_arch = "x86_64"),
+            any(target_os = "android", target_os = "linux")
+        )))]
+        {
+            let _ = (vibrator, vibrator_id);
+            Err(BinderError::Unsupported)
+        }
+    }
+
+    /// Runs a strictly read-only probe of `audio` (`android.media.IAudioService`).
+    ///
+    /// # Errors
+    /// Returns [`BinderError`] if the service is missing, descriptor mismatches, or wire reads fail.
+    pub fn probe_audio_service(&self) -> Result<AudioProbe, BinderError> {
+        let handle = self.check_service("audio")?;
+        let res = (|| {
+            self.ping(handle)?;
+            let interface = self.interface_descriptor(handle)?;
+            if interface != parcel::AUDIO_IFACE {
+                return Err(BinderError::Protocol("IAudioService interface mismatch"));
+            }
+            let music_volume = self.audio_get_stream_volume(handle, parcel::AUDIO_STREAM_MUSIC)?;
+            let music_max = self.audio_get_stream_max_volume(handle, parcel::AUDIO_STREAM_MUSIC)?;
+            let ringer_mode = self.audio_get_ringer_mode(handle)?;
+            Ok(AudioProbe {
+                interface,
+                music_volume,
+                music_max,
+                ringer_mode,
+            })
+        })();
+        self.release_handle(handle);
+        res
+    }
+
+    /// Runs a strictly read-only probe of `display` (`android.hardware.display.IDisplayManager`).
+    ///
+    /// # Errors
+    /// Returns [`BinderError`] if the service is missing, descriptor mismatches, or wire reads fail.
+    pub fn probe_display_manager(&self) -> Result<DisplayProbe, BinderError> {
+        let handle = self.check_service("display")?;
+        let res = (|| {
+            self.ping(handle)?;
+            let interface = self.interface_descriptor(handle)?;
+            if interface != parcel::DISPLAY_IFACE {
+                return Err(BinderError::Protocol("IDisplayManager interface mismatch"));
+            }
+            let display_ids = self.display_get_ids(handle, false)?;
+            let stable_size = self.display_get_stable_size(handle)?;
+            let default_display = display_ids.first().copied().unwrap_or(0);
+            let brightness = match self.display_get_brightness(handle, default_display) {
+                Ok(v) if v.is_finite() => Some(v),
+                Ok(_) => {
+                    return Err(BinderError::Protocol(
+                        "IDisplayManager returned non-finite brightness",
+                    ));
+                }
+                Err(BinderError::RemoteException(_)) => None,
+                Err(err) => return Err(err),
+            };
+            Ok(DisplayProbe {
+                interface,
+                display_ids,
+                stable_size,
+                brightness,
+            })
+        })();
+        self.release_handle(handle);
+        res
+    }
+
+    /// Runs a strictly read-only probe of `vibrator_manager` (`android.os.IVibratorManagerService`).
+    ///
+    /// # Errors
+    /// Returns [`BinderError`] if the service is missing, descriptor mismatches, or wire reads fail.
+    pub fn probe_vibrator_manager(&self) -> Result<VibratorProbe, BinderError> {
+        let handle = self.check_service("vibrator_manager")?;
+        let res = (|| {
+            self.ping(handle)?;
+            let interface = self.interface_descriptor(handle)?;
+            if interface != parcel::VIBRATOR_IFACE {
+                return Err(BinderError::Protocol(
+                    "IVibratorManagerService interface mismatch",
+                ));
+            }
+            let vibrator_ids = self.vibrator_get_ids(handle)?;
+            let capabilities = self.vibrator_get_capabilities(handle)?;
+            Ok(VibratorProbe {
+                interface,
+                vibrator_ids,
+                capabilities,
+            })
+        })();
+        self.release_handle(handle);
+        res
+    }
 }
 
 /// Bitmask wrapper for Linux `pollfd` event flags.
@@ -497,6 +942,366 @@ pub fn wake_lock_release() -> Result<(), BinderError> {
     {
         Err(BinderError::Unsupported)
     }
+}
+
+/// Reads the current volume index of `stream` via the process-cached `IAudioService` handle.
+///
+/// # Errors
+/// Returns [`BinderError`] if unsupported, denied, or Binder fails.
+pub fn audio_get_stream_volume(stream: i32) -> Result<i32, BinderError> {
+    #[cfg(all(
+        any(target_arch = "aarch64", target_arch = "x86_64"),
+        any(target_os = "android", target_os = "linux")
+    ))]
+    {
+        sys::audio_get_stream_volume_native(stream)
+    }
+    #[cfg(not(all(
+        any(target_arch = "aarch64", target_arch = "x86_64"),
+        any(target_os = "android", target_os = "linux")
+    )))]
+    {
+        let _ = stream;
+        Err(BinderError::Unsupported)
+    }
+}
+
+/// Reads the minimum volume index of `stream` via the process-cached `IAudioService` handle.
+///
+/// # Errors
+/// Returns [`BinderError`] if unsupported, denied, or Binder fails.
+pub fn audio_get_stream_min_volume(stream: i32) -> Result<i32, BinderError> {
+    #[cfg(all(
+        any(target_arch = "aarch64", target_arch = "x86_64"),
+        any(target_os = "android", target_os = "linux")
+    ))]
+    {
+        sys::audio_get_stream_min_volume_native(stream)
+    }
+    #[cfg(not(all(
+        any(target_arch = "aarch64", target_arch = "x86_64"),
+        any(target_os = "android", target_os = "linux")
+    )))]
+    {
+        let _ = stream;
+        Err(BinderError::Unsupported)
+    }
+}
+
+/// Reads the maximum volume index of `stream` via the process-cached `IAudioService` handle.
+///
+/// # Errors
+/// Returns [`BinderError`] if unsupported, denied, or Binder fails.
+pub fn audio_get_stream_max_volume(stream: i32) -> Result<i32, BinderError> {
+    #[cfg(all(
+        any(target_arch = "aarch64", target_arch = "x86_64"),
+        any(target_os = "android", target_os = "linux")
+    ))]
+    {
+        sys::audio_get_stream_max_volume_native(stream)
+    }
+    #[cfg(not(all(
+        any(target_arch = "aarch64", target_arch = "x86_64"),
+        any(target_os = "android", target_os = "linux")
+    )))]
+    {
+        let _ = stream;
+        Err(BinderError::Unsupported)
+    }
+}
+
+/// Checks whether `stream` is muted via the process-cached `IAudioService` handle.
+///
+/// # Errors
+/// Returns [`BinderError`] if unsupported, denied, or Binder fails.
+pub fn audio_is_stream_mute(stream: i32) -> Result<bool, BinderError> {
+    #[cfg(all(
+        any(target_arch = "aarch64", target_arch = "x86_64"),
+        any(target_os = "android", target_os = "linux")
+    ))]
+    {
+        sys::audio_is_stream_mute_native(stream)
+    }
+    #[cfg(not(all(
+        any(target_arch = "aarch64", target_arch = "x86_64"),
+        any(target_os = "android", target_os = "linux")
+    )))]
+    {
+        let _ = stream;
+        Err(BinderError::Unsupported)
+    }
+}
+
+/// Reads the external ringer mode via the process-cached `IAudioService` handle.
+///
+/// # Errors
+/// Returns [`BinderError`] if unsupported, denied, or Binder fails.
+pub fn audio_get_ringer_mode() -> Result<i32, BinderError> {
+    #[cfg(all(
+        any(target_arch = "aarch64", target_arch = "x86_64"),
+        any(target_os = "android", target_os = "linux")
+    ))]
+    {
+        sys::audio_get_ringer_mode_native()
+    }
+    #[cfg(not(all(
+        any(target_arch = "aarch64", target_arch = "x86_64"),
+        any(target_os = "android", target_os = "linux")
+    )))]
+    {
+        Err(BinderError::Unsupported)
+    }
+}
+
+/// Sets the volume index for `stream` via the process-cached `IAudioService` handle.
+///
+/// # Errors
+/// Returns [`BinderError`] if unsupported, permission is denied, or Binder fails.
+pub fn audio_set_stream_volume(
+    stream: i32,
+    index: i32,
+    flags: i32,
+    package: &str,
+) -> Result<(), BinderError> {
+    #[cfg(all(
+        any(target_arch = "aarch64", target_arch = "x86_64"),
+        any(target_os = "android", target_os = "linux")
+    ))]
+    {
+        sys::audio_set_stream_volume_native(stream, index, flags, package)
+    }
+    #[cfg(not(all(
+        any(target_arch = "aarch64", target_arch = "x86_64"),
+        any(target_os = "android", target_os = "linux")
+    )))]
+    {
+        let _ = (stream, index, flags, package);
+        Err(BinderError::Unsupported)
+    }
+}
+
+/// Lists active display IDs via the process-cached `IDisplayManager` handle.
+///
+/// # Errors
+/// Returns [`BinderError`] if unsupported, denied, or Binder fails.
+pub fn display_get_ids(include_disabled: bool) -> Result<Vec<i32>, BinderError> {
+    #[cfg(all(
+        any(target_arch = "aarch64", target_arch = "x86_64"),
+        any(target_os = "android", target_os = "linux")
+    ))]
+    {
+        sys::display_get_ids_native(include_disabled)
+    }
+    #[cfg(not(all(
+        any(target_arch = "aarch64", target_arch = "x86_64"),
+        any(target_os = "android", target_os = "linux")
+    )))]
+    {
+        let _ = include_disabled;
+        Err(BinderError::Unsupported)
+    }
+}
+
+/// Reads the stable display dimensions `(width, height)` via the process-cached `IDisplayManager`.
+///
+/// # Errors
+/// Returns [`BinderError`] if unsupported, denied, or Binder fails.
+pub fn display_get_stable_size() -> Result<Option<(i32, i32)>, BinderError> {
+    #[cfg(all(
+        any(target_arch = "aarch64", target_arch = "x86_64"),
+        any(target_os = "android", target_os = "linux")
+    ))]
+    {
+        sys::display_get_stable_size_native()
+    }
+    #[cfg(not(all(
+        any(target_arch = "aarch64", target_arch = "x86_64"),
+        any(target_os = "android", target_os = "linux")
+    )))]
+    {
+        Err(BinderError::Unsupported)
+    }
+}
+
+/// Reads the display brightness (`0.0..=1.0`) for `display_id` via the process-cached `IDisplayManager`.
+///
+/// # Errors
+/// Returns [`BinderError`] if unsupported, denied, or Binder fails.
+pub fn display_get_brightness(display_id: i32) -> Result<f32, BinderError> {
+    #[cfg(all(
+        any(target_arch = "aarch64", target_arch = "x86_64"),
+        any(target_os = "android", target_os = "linux")
+    ))]
+    {
+        sys::display_get_brightness_native(display_id)
+    }
+    #[cfg(not(all(
+        any(target_arch = "aarch64", target_arch = "x86_64"),
+        any(target_os = "android", target_os = "linux")
+    )))]
+    {
+        let _ = display_id;
+        Err(BinderError::Unsupported)
+    }
+}
+
+/// Sets the display brightness (`0.0..=1.0`) for `display_id` via the process-cached `IDisplayManager`.
+///
+/// # Errors
+/// Returns [`BinderError`] if unsupported, permission is denied, or Binder fails.
+pub fn display_set_brightness(display_id: i32, brightness: f32) -> Result<(), BinderError> {
+    #[cfg(all(
+        any(target_arch = "aarch64", target_arch = "x86_64"),
+        any(target_os = "android", target_os = "linux")
+    ))]
+    {
+        sys::display_set_brightness_native(display_id, brightness)
+    }
+    #[cfg(not(all(
+        any(target_arch = "aarch64", target_arch = "x86_64"),
+        any(target_os = "android", target_os = "linux")
+    )))]
+    {
+        let _ = (display_id, brightness);
+        Err(BinderError::Unsupported)
+    }
+}
+
+/// Lists device vibrator IDs via the process-cached `IVibratorManagerService` handle.
+///
+/// # Errors
+/// Returns [`BinderError`] if unsupported, denied, or Binder fails.
+pub fn vibrator_get_ids() -> Result<Vec<i32>, BinderError> {
+    #[cfg(all(
+        any(target_arch = "aarch64", target_arch = "x86_64"),
+        any(target_os = "android", target_os = "linux")
+    ))]
+    {
+        sys::vibrator_get_ids_native()
+    }
+    #[cfg(not(all(
+        any(target_arch = "aarch64", target_arch = "x86_64"),
+        any(target_os = "android", target_os = "linux")
+    )))]
+    {
+        Err(BinderError::Unsupported)
+    }
+}
+
+/// Reads the vibrator manager capabilities bitmask via the process-cached `IVibratorManagerService`.
+///
+/// # Errors
+/// Returns [`BinderError`] if unsupported, denied, or Binder fails.
+pub fn vibrator_get_capabilities() -> Result<i32, BinderError> {
+    #[cfg(all(
+        any(target_arch = "aarch64", target_arch = "x86_64"),
+        any(target_os = "android", target_os = "linux")
+    ))]
+    {
+        sys::vibrator_get_capabilities_native()
+    }
+    #[cfg(not(all(
+        any(target_arch = "aarch64", target_arch = "x86_64"),
+        any(target_os = "android", target_os = "linux")
+    )))]
+    {
+        Err(BinderError::Unsupported)
+    }
+}
+
+/// Checks whether a vibrator is active via the process-cached `IVibratorManagerService`.
+///
+/// # Errors
+/// Returns [`BinderError`] if unsupported, denied, or Binder fails.
+pub fn vibrator_is_vibrating(vibrator_id: i32) -> Result<bool, BinderError> {
+    #[cfg(all(
+        any(target_arch = "aarch64", target_arch = "x86_64"),
+        any(target_os = "android", target_os = "linux")
+    ))]
+    {
+        sys::vibrator_is_vibrating_native(vibrator_id)
+    }
+    #[cfg(not(all(
+        any(target_arch = "aarch64", target_arch = "x86_64"),
+        any(target_os = "android", target_os = "linux")
+    )))]
+    {
+        let _ = vibrator_id;
+        Err(BinderError::Unsupported)
+    }
+}
+
+/// Triggers a one-shot vibration directly via `IVibratorManagerService::vibrate` (API 37 layout).
+///
+/// # Errors
+/// Returns [`BinderError`] if unsupported, parameters are invalid, permission is denied, or Binder fails.
+pub fn vibrator_vibrate_oneshot(
+    duration_ms: i32,
+    amplitude: Option<u8>,
+    force: bool,
+    package: &str,
+) -> Result<(), BinderError> {
+    #[cfg(all(
+        any(target_arch = "aarch64", target_arch = "x86_64"),
+        any(target_os = "android", target_os = "linux")
+    ))]
+    {
+        sys::vibrator_vibrate_oneshot_native(duration_ms, amplitude, force, package)
+    }
+    #[cfg(not(all(
+        any(target_arch = "aarch64", target_arch = "x86_64"),
+        any(target_os = "android", target_os = "linux")
+    )))]
+    {
+        let _ = (duration_ms, amplitude, force, package);
+        Err(BinderError::Unsupported)
+    }
+}
+
+/// Cancels active vibrations owned by this process via `IVibratorManagerService::cancelVibrate`.
+///
+/// # Errors
+/// Returns [`BinderError`] if unsupported, denied, or Binder fails.
+pub fn vibrator_cancel(usage_filter: i32) -> Result<(), BinderError> {
+    #[cfg(all(
+        any(target_arch = "aarch64", target_arch = "x86_64"),
+        any(target_os = "android", target_os = "linux")
+    ))]
+    {
+        sys::vibrator_cancel_native(usage_filter)
+    }
+    #[cfg(not(all(
+        any(target_arch = "aarch64", target_arch = "x86_64"),
+        any(target_os = "android", target_os = "linux")
+    )))]
+    {
+        let _ = usage_filter;
+        Err(BinderError::Unsupported)
+    }
+}
+
+/// Standalone strictly read-only probe of `audio` (`android.media.IAudioService`).
+///
+/// # Errors
+/// Returns [`BinderError`] if `/dev/binder` or `IAudioService` cannot be probed cleanly.
+pub fn probe_audio_service() -> Result<AudioProbe, BinderError> {
+    BinderClient::open()?.probe_audio_service()
+}
+
+/// Standalone strictly read-only probe of `display` (`android.hardware.display.IDisplayManager`).
+///
+/// # Errors
+/// Returns [`BinderError`] if `/dev/binder` or `IDisplayManager` cannot be probed cleanly.
+pub fn probe_display_manager() -> Result<DisplayProbe, BinderError> {
+    BinderClient::open()?.probe_display_manager()
+}
+
+/// Standalone strictly read-only probe of `vibrator_manager` (`android.os.IVibratorManagerService`).
+///
+/// # Errors
+/// Returns [`BinderError`] if `/dev/binder` or `IVibratorManagerService` cannot be probed cleanly.
+pub fn probe_vibrator_manager() -> Result<VibratorProbe, BinderError> {
+    BinderClient::open()?.probe_vibrator_manager()
 }
 
 /// Polls up to two borrowed file descriptors with sub-millisecond precision via `ppoll(2)`.

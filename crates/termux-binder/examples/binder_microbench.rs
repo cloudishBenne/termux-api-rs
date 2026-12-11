@@ -13,6 +13,7 @@ const SERVICES: &[&str] = &[
     "clipboard",
     "audio",
     "display",
+    "vibrator_manager",
     "SurfaceFlinger",
 ];
 
@@ -102,7 +103,112 @@ fn bench_shell_activity(label: &str, raw_args: &[&str]) -> Result<(), String> {
     Ok(())
 }
 
+fn run_aidl_probe() -> ExitCode {
+    let mut ok = true;
+
+    let t_audio = Instant::now();
+    match termux_binder::probe_audio_service() {
+        Ok(p) => {
+            let min = termux_binder::audio_get_stream_min_volume(
+                termux_binder::parcel::AUDIO_STREAM_MUSIC,
+            );
+            let mute =
+                termux_binder::audio_is_stream_mute(termux_binder::parcel::AUDIO_STREAM_MUSIC);
+            let set_res = termux_binder::audio_set_stream_volume(
+                termux_binder::parcel::AUDIO_STREAM_MUSIC,
+                p.music_volume,
+                0,
+                "com.android.shell",
+            );
+            println!(
+                "  IAudioService          {:>4}us  iface={} music={}/{} min={min:?} mute={mute:?} ringer={} set={set_res:?}",
+                t_audio.elapsed().as_micros(),
+                p.interface,
+                p.music_volume,
+                p.music_max,
+                p.ringer_mode
+            );
+            if set_res.is_err() {
+                ok = false;
+            }
+        }
+        Err(err) => {
+            eprintln!("  IAudioService          FAIL: {err}");
+            ok = false;
+        }
+    }
+
+    let t_disp = Instant::now();
+    match termux_binder::probe_display_manager() {
+        Ok(p) => {
+            let set_res = p
+                .brightness
+                .map(|b| termux_binder::display_set_brightness(0, b));
+            println!(
+                "  IDisplayManager        {:>4}us  iface={} ids={:?} stable_size={:?} brightness={:?} set={set_res:?}",
+                t_disp.elapsed().as_micros(),
+                p.interface,
+                p.display_ids,
+                p.stable_size,
+                p.brightness
+            );
+            if matches!(set_res, Some(Err(_))) {
+                ok = false;
+            }
+        }
+        Err(err) => {
+            eprintln!("  IDisplayManager        FAIL: {err}");
+            ok = false;
+        }
+    }
+
+    let t_vib = Instant::now();
+    match termux_binder::probe_vibrator_manager() {
+        Ok(p) => {
+            let vib_res =
+                termux_binder::vibrator_vibrate_oneshot(50, Some(128), false, "com.android.shell");
+            let cancel_res = termux_binder::vibrator_cancel(-1);
+            println!(
+                "  IVibratorManagerService {:>3}us  iface={} ids={:?} caps=0x{:x} vibrate={vib_res:?} cancel={cancel_res:?}",
+                t_vib.elapsed().as_micros(),
+                p.interface,
+                p.vibrator_ids,
+                p.capabilities
+            );
+            if vib_res.is_err() || cancel_res.is_err() {
+                ok = false;
+            }
+        }
+        Err(err) => {
+            eprintln!("  IVibratorManagerService FAIL: {err}");
+            ok = false;
+        }
+    }
+
+    let t_clip = Instant::now();
+    let set_clip = termux_binder::clipboard_set("api37-aosp-roundtrip", "com.android.shell", 0);
+    let get_clip = termux_binder::clipboard_get("com.android.shell", 0);
+    println!(
+        "  IClipboard(AOSP)       {:>4}us  set={set_clip:?} get={get_clip:?}",
+        t_clip.elapsed().as_micros()
+    );
+    if set_clip.is_err()
+        || get_clip.as_ref().ok().and_then(Option::as_deref) != Some("api37-aosp-roundtrip")
+    {
+        ok = false;
+    }
+
+    if ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
 fn main() -> ExitCode {
+    if std::env::args().nth(1).as_deref() == Some("--aidl-probe") {
+        return run_aidl_probe();
+    }
     let t0 = Instant::now();
     let client = match BinderClient::open() {
         Ok(c) => c,

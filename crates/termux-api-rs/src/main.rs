@@ -1,3 +1,4 @@
+mod applets;
 mod doctor;
 
 use std::env;
@@ -15,16 +16,26 @@ const APPLETS: &[&str] = &[
     "termux-wake-lock",
     "termux-wake-unlock",
     "termux-open-url",
+    "termux-toast",
+    "termux-notification",
+    "termux-tts-engines",
+    "termux-tts-speak",
+    "termux-vibrate",
+    "termux-volume",
+    "termux-brightness",
 ];
 
 #[derive(Debug, PartialEq, Eq)]
-enum GetoptsResult<'a> {
+pub(crate) enum GetoptsResult<'a> {
     Help,
     Positional(&'a [String]),
 }
 
 /// Mirrors POSIX `while getopts :h option` used by upstream Termux shell scripts.
-fn parse_getopts_h<'a>(applet: &str, args: &'a [String]) -> Result<GetoptsResult<'a>, String> {
+pub(crate) fn parse_getopts_h<'a>(
+    applet: &str,
+    args: &'a [String],
+) -> Result<GetoptsResult<'a>, String> {
     let mut idx = 0;
     while idx < args.len() {
         let arg = &args[idx];
@@ -62,7 +73,11 @@ fn resolve_applet<'a>(argv0: &'a str, first_arg: Option<&'a str>) -> Option<(&'a
     None
 }
 
-fn fallback_stock(applet: &str, args: &[String], stdin_bytes: Option<&[u8]>) -> Result<(), String> {
+pub(crate) fn fallback_stock(
+    applet: &str,
+    args: &[String],
+    stdin_bytes: Option<&[u8]>,
+) -> Result<(), String> {
     let stock = format!("{TERMUX_USR_BIN}/{applet}");
     if let Some(bytes) = stdin_bytes {
         let mut child = Command::new(&stock)
@@ -207,6 +222,13 @@ fn main() -> ExitCode {
                 run_wake("termux-wake-unlock", "com.termux.service_wake_unlock", args)
             }
             "termux-open-url" => run_open_url(args),
+            "termux-toast" => applets::run_toast(args),
+            "termux-notification" => applets::run_notification(args),
+            "termux-tts-engines" => applets::run_tts_engines(args),
+            "termux-tts-speak" => applets::run_tts_speak(args),
+            "termux-vibrate" => applets::run_vibrate(args),
+            "termux-volume" => applets::run_volume(args),
+            "termux-brightness" => applets::run_brightness(args),
             _ => Err(format!("unknown applet: {applet}")),
         };
         return match res {

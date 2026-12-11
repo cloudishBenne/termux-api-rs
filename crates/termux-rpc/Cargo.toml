@@ -1,0 +1,15 @@
+[package]
+name = "termux-rpc"
+description = "Zero-dependency in-process Android Binder RPC daemon with bounded framing and sliding-window wake-lease"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+termux-binder = { path = "../termux-binder" }
+termux-ipc = { path = "../termux-ipc" }
+
+[lints]
+workspace = true

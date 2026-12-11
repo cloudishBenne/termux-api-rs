@@ -4,6 +4,7 @@ members = [
   "crates/termux-ipc",
   "crates/termux-api-rs",
   "crates/termux-bash-builtin",
+  "crates/termux-rpc",
   "xtask",
 ]
 resolver = "2"

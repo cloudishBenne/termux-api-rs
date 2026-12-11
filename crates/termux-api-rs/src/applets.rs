@@ -652,6 +652,9 @@ pub fn parse_tts_speak_args(args: &[String]) -> Result<TtsSpeakParse, String> {
             if ch == 'h' {
                 return Ok(TtsSpeakParse::Help);
             }
+            if !matches!(ch, 'e' | 'l' | 'n' | 'v' | 'p' | 'r' | 's') {
+                return Err(format!("termux-tts-speak: illegal option -{ch}"));
+            }
             let val = next_short_opt_value("termux-tts-speak", ch, rest, args, &mut idx)?;
             match ch {
                 'e' => engine = Some(val),
@@ -661,7 +664,7 @@ pub fn parse_tts_speak_args(args: &[String]) -> Result<TtsSpeakParse, String> {
                 'p' => pitch = Some(parse_positive_float("pitch", &val)?),
                 'r' => rate = Some(parse_positive_float("rate", &val)?),
                 's' => stream = Some(val),
-                other => return Err(format!("termux-tts-speak: illegal option -{other}")),
+                _ => unreachable!(),
             }
         }
         idx += 1;

@@ -13,6 +13,13 @@ pub const DEFAULT_APPLETS: &[&str] = &[
     "termux-wake-lock",
     "termux-wake-unlock",
     "termux-open-url",
+    "termux-toast",
+    "termux-notification",
+    "termux-tts-engines",
+    "termux-tts-speak",
+    "termux-vibrate",
+    "termux-volume",
+    "termux-brightness",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -7,7 +7,7 @@
 
 set -eu
 
-DEFAULT_APPLETS="termux-clipboard-get termux-clipboard-set termux-wake-lock termux-wake-unlock termux-open-url"
+DEFAULT_APPLETS="termux-clipboard-get termux-clipboard-set termux-wake-lock termux-wake-unlock termux-open-url termux-toast termux-notification termux-tts-engines termux-tts-speak termux-vibrate termux-volume termux-brightness"
 
 BIN_DIR="${HOME:-}/.local/bin"
 BINARY=""

@@ -1,4 +1,4 @@
-//! Encapsulated `aarch64` Linux/Android raw `svc #0` syscalls and `/dev/binder` client.
+//! Encapsulated `aarch64` / `x86_64` Linux/Android raw syscalls and `/dev/binder` client.
 
 #![allow(unsafe_code)]
 
@@ -18,16 +18,38 @@ use crate::parcel::{
 };
 use crate::{BinderError, ParcelReply, PollEvents, ServiceHandle};
 
-const SYS_IOCTL: usize = 29;
-const SYS_OPENAT: usize = 56;
-const SYS_CLOSE: usize = 57;
-const SYS_PIPE2: usize = 59;
-const SYS_READ: usize = 63;
-const SYS_PPOLL: usize = 73;
-const SYS_GETPID: usize = 172;
-const SYS_MUNMAP: usize = 215;
-const SYS_MMAP: usize = 222;
-const SYS_GETRANDOM: usize = 278;
+#[cfg(target_arch = "aarch64")]
+mod nr {
+    pub const SYS_IOCTL: usize = 29;
+    pub const SYS_OPENAT: usize = 56;
+    pub const SYS_CLOSE: usize = 57;
+    pub const SYS_PIPE2: usize = 59;
+    pub const SYS_READ: usize = 63;
+    pub const SYS_PPOLL: usize = 73;
+    pub const SYS_GETPID: usize = 172;
+    pub const SYS_MUNMAP: usize = 215;
+    pub const SYS_MMAP: usize = 222;
+    pub const SYS_GETRANDOM: usize = 278;
+}
+
+#[cfg(target_arch = "x86_64")]
+mod nr {
+    pub const SYS_READ: usize = 0;
+    pub const SYS_CLOSE: usize = 3;
+    pub const SYS_MMAP: usize = 9;
+    pub const SYS_MUNMAP: usize = 11;
+    pub const SYS_IOCTL: usize = 16;
+    pub const SYS_GETPID: usize = 39;
+    pub const SYS_OPENAT: usize = 257;
+    pub const SYS_PPOLL: usize = 271;
+    pub const SYS_PIPE2: usize = 293;
+    pub const SYS_GETRANDOM: usize = 318;
+}
+
+use nr::{
+    SYS_CLOSE, SYS_GETPID, SYS_GETRANDOM, SYS_IOCTL, SYS_MMAP, SYS_MUNMAP, SYS_OPENAT, SYS_PIPE2,
+    SYS_PPOLL, SYS_READ,
+};
 
 const AT_FDCWD: usize = usize::MAX - 99;
 const O_RDWR: usize = 2;
@@ -112,6 +134,7 @@ struct KernelTimespec {
     tv_nsec: i64,
 }
 
+#[cfg(target_arch = "aarch64")]
 #[inline]
 unsafe fn syscall6(
     nr: usize,
@@ -134,6 +157,38 @@ unsafe fn syscall6(
             in("x3") a3,
             in("x4") a4,
             in("x5") a5,
+            options(nostack),
+        );
+    }
+    ret
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn syscall6(
+    nr: usize,
+    a0: usize,
+    a1: usize,
+    a2: usize,
+    a3: usize,
+    a4: usize,
+    a5: usize,
+) -> isize {
+    let ret: isize;
+    // SAFETY: Caller upholds the Linux x86_64 kernel ABI contract for syscall `nr`.
+    // The x86_64 `syscall` instruction clobbers `rcx` and `r11`.
+    unsafe {
+        asm!(
+            "syscall",
+            inout("rax") nr => ret,
+            in("rdi") a0,
+            in("rsi") a1,
+            in("rdx") a2,
+            in("r10") a3,
+            in("r8") a4,
+            in("r9") a5,
+            out("rcx") _,
+            out("r11") _,
             options(nostack),
         );
     }
@@ -169,7 +224,7 @@ fn sys_openat(nul_terminated_path: &[u8], flags: usize) -> Result<i32, i32> {
 }
 
 fn sys_getpid() -> i32 {
-    // SAFETY: `SYS_GETPID` (172 on aarch64) takes no arguments and always returns the current PID.
+    // SAFETY: `SYS_GETPID` (172 on aarch64, 39 on x86_64) takes no arguments and always returns the current PID.
     let ret = unsafe { syscall6(SYS_GETPID, 0, 0, 0, 0, 0, 0) };
     i32::try_from(ret).unwrap_or(-1)
 }
@@ -196,10 +251,12 @@ fn sys_mmap_ro(len: usize, fd: i32) -> Result<usize, i32> {
     let fd_arg = fd_to_arg(fd)?;
     // SAFETY: Requests a kernel-chosen (`addr = 0`) read-only private Binder buffer mapping.
     let ret = unsafe { syscall6(SYS_MMAP, 0, len, PROT_READ, MAP_PRIVATE, fd_arg, 0) };
-    if ret <= 0 {
-        Err(if ret == 0 { 12 } else { errno_from_ret(ret) })
+    if (-4095..0).contains(&ret) {
+        Err(errno_from_ret(ret))
+    } else if ret == 0 {
+        Err(12)
     } else {
-        usize::try_from(ret).map_err(|_| 12)
+        Ok(usize::from_ne_bytes(ret.to_ne_bytes()))
     }
 }
 
@@ -240,7 +297,7 @@ fn sys_read(fd: i32, buf: &mut [u8]) -> Result<usize, i32> {
     }
 }
 
-pub fn fill_random_aarch64(buf: &mut [u8]) -> Result<(), BinderError> {
+pub fn fill_random_native(buf: &mut [u8]) -> Result<(), BinderError> {
     let mut filled = 0;
     while filled < buf.len() {
         let tail = &mut buf[filled..];
@@ -276,7 +333,7 @@ pub fn fill_random_aarch64(buf: &mut [u8]) -> Result<(), BinderError> {
     Ok(())
 }
 
-pub fn poll_fds_aarch64(
+pub fn poll_fds_native(
     fd0: Option<(BorrowedFd<'_>, PollEvents)>,
     fd1: Option<(BorrowedFd<'_>, PollEvents)>,
     timeout: Duration,
@@ -1015,14 +1072,14 @@ fn wake_lock_token() -> u64 {
     u64::try_from((&raw const WAKE_LOCK_TOKEN_ANCHOR).addr()).unwrap_or(1)
 }
 
-pub fn shell_activity_aarch64(args: &[&str]) -> Result<(), BinderError> {
+pub fn shell_activity_native(args: &[&str]) -> Result<(), BinderError> {
     with_session(|session| {
         let handle = session.activity()?;
         session.client.shell_command_strs(handle, args)
     })
 }
 
-pub fn clipboard_get_aarch64(package: &str, user_id: i32) -> Result<Option<String>, BinderError> {
+pub fn clipboard_get_native(package: &str, user_id: i32) -> Result<Option<String>, BinderError> {
     with_session(|session| {
         let handle = session.clipboard()?;
         session
@@ -1031,7 +1088,7 @@ pub fn clipboard_get_aarch64(package: &str, user_id: i32) -> Result<Option<Strin
     })
 }
 
-pub fn clipboard_set_aarch64(text: &str, package: &str, user_id: i32) -> Result<(), BinderError> {
+pub fn clipboard_set_native(text: &str, package: &str, user_id: i32) -> Result<(), BinderError> {
     with_session(|session| {
         let handle = session.clipboard()?;
         session
@@ -1040,7 +1097,7 @@ pub fn clipboard_set_aarch64(text: &str, package: &str, user_id: i32) -> Result<
     })
 }
 
-pub fn wake_lock_acquire_aarch64(tag: &str, package: &str) -> Result<(), BinderError> {
+pub fn wake_lock_acquire_native(tag: &str, package: &str) -> Result<(), BinderError> {
     let token = wake_lock_token();
     with_session(|session| {
         let handle = session.power()?;
@@ -1050,10 +1107,47 @@ pub fn wake_lock_acquire_aarch64(tag: &str, package: &str) -> Result<(), BinderE
     })
 }
 
-pub fn wake_lock_release_aarch64() -> Result<(), BinderError> {
+pub fn wake_lock_release_native() -> Result<(), BinderError> {
     let token = wake_lock_token();
     with_session(|session| {
         let handle = session.power()?;
         session.client.release_wake_lock(handle, token)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        O_CLOEXEC, O_NONBLOCK, O_RDWR, fill_random_native, sys_close, sys_getpid, sys_openat,
+        sys_pipe2, sys_read,
+    };
+
+    #[test]
+    fn raw_getpid_matches_std_process_id() {
+        let expected = i32::try_from(std::process::id()).expect("pid fits i32");
+        assert_eq!(sys_getpid(), expected);
+    }
+
+    #[test]
+    fn raw_openat_pipe2_read_close_syscalls_work() {
+        let devnull = sys_openat(b"/dev/null\0", O_RDWR | O_CLOEXEC).expect("open /dev/null");
+        assert!(devnull >= 0);
+        let mut scratch = [0_u8; 8];
+        assert_eq!(sys_read(devnull, &mut scratch), Ok(0));
+        sys_close(devnull);
+
+        let fds = sys_pipe2(O_CLOEXEC | O_NONBLOCK).expect("pipe2");
+        assert!(fds[0] >= 0 && fds[1] >= 0);
+        // Empty non-blocking pipe returns EAGAIN (11).
+        assert_eq!(sys_read(fds[0], &mut scratch), Err(11));
+        sys_close(fds[0]);
+        sys_close(fds[1]);
+    }
+
+    #[test]
+    fn raw_getrandom_fills_buffer() {
+        let mut buf = [0_u8; 32];
+        fill_random_native(&mut buf).expect("getrandom");
+        assert!(buf.iter().any(|&b| b != 0));
+    }
 }

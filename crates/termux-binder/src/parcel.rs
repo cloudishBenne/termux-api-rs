@@ -69,6 +69,8 @@ const FLAT_OBJECT_SIZE: usize = 24;
 const MAX_INLINE_OFFSETS: usize = 8;
 const INLINE_DATA_CAP: usize = 512;
 const BUNDLE_MAGIC: u32 = 0x4C44_4E42; // 'BNDL'
+const MAX_I32_ARRAY_LEN: usize = 1024;
+const MAX_STRING_UNITS: usize = 1_048_576;
 
 /// Compact Android Binder parcel buffer with 512-byte inline stack storage
 /// (zero heap allocations on the common IPC hot path) and inline object offset tracking.
@@ -112,11 +114,41 @@ impl ParcelBuf {
         &self.offsets[..self.offsets_len]
     }
 
-    fn len(&self) -> usize {
+    #[must_use]
+    pub fn len(&self) -> usize {
         match &self.heap {
             Some(vec) => vec.len(),
             None => self.inline_len,
         }
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn write_bytes(&mut self, bytes: &[u8]) {
+        self.push_bytes(bytes);
+    }
+
+    /// Patches a 4-byte little-endian `i32` at `offset` (e.g. for length-prefixed `Bundle` payloads).
+    ///
+    /// # Errors
+    /// Returns an error if `offset..offset + 4` lies outside the written parcel buffer.
+    pub fn write_i32_at(&mut self, offset: usize, value: i32) -> Result<(), &'static str> {
+        let end = offset
+            .checked_add(4)
+            .ok_or("parcel patch offset overflow")?;
+        let slice = match &mut self.heap {
+            Some(vec) => vec.get_mut(offset..end),
+            None => self
+                .inline
+                .get_mut(..self.inline_len)
+                .and_then(|s| s.get_mut(offset..end)),
+        }
+        .ok_or("parcel patch offset out of bounds")?;
+        slice.copy_from_slice(&value.to_le_bytes());
+        Ok(())
     }
 
     fn spill_to_heap(&mut self, additional: usize) -> &mut Vec<u8> {
@@ -311,17 +343,28 @@ impl ParcelBuf {
 }
 
 /// Safe bounds-checked reader for Android Binder reply parcels.
-struct ParcelReader<'a> {
+#[derive(Debug, Clone)]
+pub struct ParcelReader<'a> {
     buf: &'a [u8],
     pos: usize,
 }
 
 impl<'a> ParcelReader<'a> {
-    const fn new(buf: &'a [u8]) -> Self {
+    #[must_use]
+    pub const fn new(buf: &'a [u8]) -> Self {
         Self { buf, pos: 0 }
     }
 
-    fn read_bytes(&mut self, len: usize) -> Result<&'a [u8], &'static str> {
+    #[must_use]
+    pub const fn remaining(&self) -> usize {
+        self.buf.len().saturating_sub(self.pos)
+    }
+
+    /// Reads `len` raw bytes from the current cursor.
+    ///
+    /// # Errors
+    /// Returns an error if the parcel does not contain `len` remaining bytes.
+    pub fn read_bytes(&mut self, len: usize) -> Result<&'a [u8], &'static str> {
         let end = self
             .pos
             .checked_add(len)
@@ -334,28 +377,48 @@ impl<'a> ParcelReader<'a> {
         Ok(slice)
     }
 
-    fn read_i32(&mut self) -> Result<i32, &'static str> {
+    /// Reads a little-endian `i32`.
+    ///
+    /// # Errors
+    /// Returns an error if fewer than 4 bytes remain.
+    pub fn read_i32(&mut self) -> Result<i32, &'static str> {
         let b = self.read_bytes(4)?;
         Ok(i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
 
-    fn read_u32(&mut self) -> Result<u32, &'static str> {
+    /// Reads a little-endian `u32`.
+    ///
+    /// # Errors
+    /// Returns an error if fewer than 4 bytes remain.
+    pub fn read_u32(&mut self) -> Result<u32, &'static str> {
         let b = self.read_bytes(4)?;
         Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
 
-    fn read_i64(&mut self) -> Result<i64, &'static str> {
+    /// Reads a little-endian `i64`.
+    ///
+    /// # Errors
+    /// Returns an error if fewer than 8 bytes remain.
+    pub fn read_i64(&mut self) -> Result<i64, &'static str> {
         let b = self.read_bytes(8)?;
         Ok(i64::from_le_bytes([
             b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
         ]))
     }
 
-    fn read_f32(&mut self) -> Result<f32, &'static str> {
+    /// Reads an IEEE-754 little-endian `f32`.
+    ///
+    /// # Errors
+    /// Returns an error if fewer than 4 bytes remain.
+    pub fn read_f32(&mut self) -> Result<f32, &'static str> {
         Ok(f32::from_bits(self.read_u32()?))
     }
 
-    fn read_bool(&mut self) -> Result<bool, &'static str> {
+    /// Reads a strict Binder boolean (`0` or `1`).
+    ///
+    /// # Errors
+    /// Returns an error if truncated or not `0`/`1`.
+    pub fn read_bool(&mut self) -> Result<bool, &'static str> {
         match self.read_i32()? {
             0 => Ok(false),
             1 => Ok(true),
@@ -363,15 +426,25 @@ impl<'a> ParcelReader<'a> {
         }
     }
 
-    fn read_i32_array(&mut self) -> Result<Vec<i32>, &'static str> {
+    /// Reads a bounds-checked `int[]` (`-1` => empty, `0..=1024` => elements).
+    ///
+    /// # Errors
+    /// Returns an error if the length header is out of range or exceeds remaining bytes.
+    pub fn read_i32_array(&mut self) -> Result<Vec<i32>, &'static str> {
         let raw_len = self.read_i32()?;
         if raw_len == -1 {
             return Ok(Vec::new());
         }
-        if !(0..=1024).contains(&raw_len) {
+        let len = usize::try_from(raw_len).map_err(|_| "invalid int[] length in parcel")?;
+        if len > MAX_I32_ARRAY_LEN {
             return Err("invalid int[] length in parcel");
         }
-        let len = usize::try_from(raw_len).map_err(|_| "int[] length overflow")?;
+        let needed = len
+            .checked_mul(4)
+            .ok_or("int[] byte length overflow in parcel")?;
+        if self.remaining() < needed {
+            return Err("truncated int[] payload in parcel");
+        }
         let mut out = Vec::with_capacity(len);
         for _ in 0..len {
             out.push(self.read_i32()?);
@@ -379,12 +452,19 @@ impl<'a> ParcelReader<'a> {
         Ok(out)
     }
 
-    fn read_string8(&mut self) -> Result<Option<&'a str>, &'static str> {
+    /// Reads a NUL-terminated 4-byte padded `UTF-8` `String8` (`-1` => `None`).
+    ///
+    /// # Errors
+    /// Returns an error if length is negative (`< -1`), exceeds limits, truncated, or invalid UTF-8.
+    pub fn read_string8(&mut self) -> Result<Option<&'a str>, &'static str> {
         let raw_len = self.read_i32()?;
         if raw_len == -1 {
             return Ok(None);
         }
         let byte_len = usize::try_from(raw_len).map_err(|_| "negative String8 length")?;
+        if byte_len > MAX_STRING_UNITS {
+            return Err("String8 length exceeds limit");
+        }
         let padded = byte_len
             .checked_add(1)
             .and_then(|n| n.checked_add(3))
@@ -395,12 +475,49 @@ impl<'a> ParcelReader<'a> {
         Ok(Some(text))
     }
 
-    fn skip_string16(&mut self) -> Result<(), &'static str> {
+    /// Reads a NUL-terminated 4-byte padded `UTF-16LE` `String16` (`-1` => `None`).
+    ///
+    /// # Errors
+    /// Returns an error if length is invalid, exceeds limits, or payload is truncated.
+    pub fn read_string16(&mut self) -> Result<Option<String>, &'static str> {
+        let raw_len = self.read_i32()?;
+        if raw_len == -1 {
+            return Ok(None);
+        }
+        let units = usize::try_from(raw_len).map_err(|_| "negative String16 length")?;
+        if units > MAX_STRING_UNITS {
+            return Err("String16 length exceeds limit");
+        }
+        let byte_len = units
+            .checked_mul(2)
+            .ok_or("String16 byte length overflow")?;
+        let padded = units
+            .checked_add(1)
+            .and_then(|n| n.checked_mul(2))
+            .and_then(|n| n.checked_add(3))
+            .map(|n| n & !3)
+            .ok_or("String16 length overflow")?;
+        let raw = self.read_bytes(padded)?;
+        let mut code_units = Vec::with_capacity(units);
+        for pair in raw[..byte_len].chunks_exact(2) {
+            code_units.push(u16::from_le_bytes([pair[0], pair[1]]));
+        }
+        Ok(Some(String::from_utf16_lossy(&code_units)))
+    }
+
+    /// Skips a NUL-terminated 4-byte padded `UTF-16LE` `String16`.
+    ///
+    /// # Errors
+    /// Returns an error if length is invalid, exceeds limits, or payload is truncated.
+    pub fn skip_string16(&mut self) -> Result<(), &'static str> {
         let raw_len = self.read_i32()?;
         if raw_len == -1 {
             return Ok(());
         }
         let units = usize::try_from(raw_len).map_err(|_| "negative String16 length")?;
+        if units > MAX_STRING_UNITS {
+            return Err("String16 length exceeds limit");
+        }
         let padded = units
             .checked_add(1)
             .and_then(|n| n.checked_mul(2))
@@ -411,7 +528,11 @@ impl<'a> ParcelReader<'a> {
         Ok(())
     }
 
-    fn skip_bundle(&mut self) -> Result<(), &'static str> {
+    /// Skips an Android `BaseBundle` / `Bundle` (including Android 17's trailing boolean flag).
+    ///
+    /// # Errors
+    /// Returns an error if magic, length, payload, or trailing flag is malformed.
+    pub fn skip_bundle(&mut self) -> Result<(), &'static str> {
         let raw_len = self.read_i32()?;
         if raw_len == -1 || raw_len == 0 {
             return Ok(());
@@ -880,7 +1001,7 @@ pub fn decode_point_reply(buf: &[u8]) -> Result<Option<(i32, i32)>, &'static str
 /// Decodes a `UTF-16LE` `String16` from the beginning of a Binder reply parcel.
 ///
 /// # Errors
-/// Returns an error if `buf` is truncated or contains a negative length header.
+/// Returns an error if `buf` is truncated, exceeds size limits, or contains a negative length header.
 pub fn decode_string16(buf: &[u8]) -> Result<String, &'static str> {
     let len_bytes = buf.get(0..4).ok_or("short String16 header")?;
     let raw_len = i32::from_le_bytes([len_bytes[0], len_bytes[1], len_bytes[2], len_bytes[3]]);
@@ -888,17 +1009,36 @@ pub fn decode_string16(buf: &[u8]) -> Result<String, &'static str> {
         return Err("null String16 in parcel");
     }
     let unit_count = usize::try_from(raw_len).map_err(|_| "negative String16 length")?;
+    if unit_count > MAX_STRING_UNITS {
+        return Err("String16 length exceeds limit");
+    }
     let byte_len = unit_count
         .checked_mul(2)
         .ok_or("String16 byte length overflow")?;
-    let payload = buf
-        .get(4..4_usize.saturating_add(byte_len))
-        .ok_or("truncated String16 payload")?;
+    let end = 4_usize
+        .checked_add(byte_len)
+        .ok_or("String16 end offset overflow")?;
+    let payload = buf.get(4..end).ok_or("truncated String16 payload")?;
     let mut units = Vec::with_capacity(unit_count);
     for pair in payload.chunks_exact(2) {
         units.push(u16::from_le_bytes([pair[0], pair[1]]));
     }
     Ok(String::from_utf16_lossy(&units))
+}
+
+/// Formats up to `max_bytes` of `buf` as compact lowercase hex for wire-drift diagnostics.
+#[must_use]
+pub fn hex_preview(buf: &[u8], max_bytes: usize) -> String {
+    use std::fmt::Write;
+    let shown = buf.len().min(max_bytes);
+    let mut out = String::with_capacity(shown * 2 + 3);
+    for &b in &buf[..shown] {
+        let _ = write!(out, "{b:02x}");
+    }
+    if buf.len() > shown {
+        out.push_str("...");
+    }
+    out
 }
 
 /// Extracts `BINDER_TYPE_HANDLE` descriptors from a Binder reply buffer and offset array.
@@ -1231,5 +1371,51 @@ mod tests {
         null_point.write_i32(0);
         null_point.write_i32(0);
         assert_eq!(decode_point_reply(null_point.data()), Ok(None));
+    }
+
+    #[test]
+    fn array_and_string_decoders_reject_oneui9_drift_and_truncated_lengths() {
+        // Simulated One UI 9 IDisplayManager reply: NoException (0) + bogus int[] length
+        let mut bogus_len = ParcelBuf::new();
+        bogus_len.write_i32(0);
+        bogus_len.write_i32(0x0010_0000);
+        assert_eq!(
+            decode_i32_array_reply(bogus_len.data()),
+            Err("invalid int[] length in parcel")
+        );
+
+        let mut neg_len = ParcelBuf::new();
+        neg_len.write_i32(0);
+        neg_len.write_i32(-2);
+        assert_eq!(
+            decode_i32_array_reply(neg_len.data()),
+            Err("invalid int[] length in parcel")
+        );
+
+        // Length claims 8 elements but only 2 elements follow -> fails closed before allocating
+        let mut truncated = ParcelBuf::new();
+        truncated.write_i32(0);
+        truncated.write_i32(8);
+        truncated.write_i32(0);
+        truncated.write_i32(1);
+        assert_eq!(
+            decode_i32_array_reply(truncated.data()),
+            Err("truncated int[] payload in parcel")
+        );
+
+        // ParcelBuf::write_i32_at + ParcelReader::read_string16
+        let mut patched = ParcelBuf::new();
+        patched.write_i32(0);
+        patched
+            .write_string16("android.app.IActivityManager")
+            .expect("s16");
+        patched.write_i32_at(0, 42).expect("patch");
+        let mut reader = super::ParcelReader::new(patched.data());
+        assert_eq!(reader.read_i32(), Ok(42));
+        assert_eq!(
+            reader.read_string16().expect("read_string16").as_deref(),
+            Some("android.app.IActivityManager")
+        );
+        assert!(patched.write_i32_at(1000, 1).is_err());
     }
 }

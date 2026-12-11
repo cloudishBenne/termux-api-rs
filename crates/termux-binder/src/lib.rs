@@ -47,6 +47,18 @@ pub struct DisplayProbe {
     pub display_ids: Vec<i32>,
     pub stable_size: Option<(i32, i32)>,
     pub brightness: Option<f32>,
+    pub oem_drift: Vec<String>,
+}
+
+/// Raw reply snapshot from a strictly read-only Binder transaction probe (`--dump-parcel`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawProbeReply {
+    pub service: String,
+    pub interface: String,
+    pub tx_code: u32,
+    pub exception_code: Option<i32>,
+    pub data: Vec<u8>,
+    pub handle_count: usize,
 }
 
 /// Read-only `android.os.IVibratorManagerService` liveness & wire-compatibility snapshot.
@@ -62,6 +74,11 @@ pub enum BinderError {
     Unsupported,
     Unavailable(String),
     Protocol(&'static str),
+    OemDrift {
+        service: &'static str,
+        method: &'static str,
+        detail: String,
+    },
     RemoteException(i32),
     CommandFailed(String),
 }
@@ -77,6 +94,11 @@ impl fmt::Display for BinderError {
             }
             Self::Unavailable(msg) => write!(f, "binder unavailable: {msg}"),
             Self::Protocol(msg) => write!(f, "binder wire protocol error: {msg}"),
+            Self::OemDrift {
+                service,
+                method,
+                detail,
+            } => write!(f, "OEM wire drift on {service}::{method}: {detail}"),
             Self::RemoteException(code) => write!(f, "binder remote exception code {code}"),
             Self::CommandFailed(msg) => write!(f, "binder shell command failed: {msg}"),
         }
@@ -84,6 +106,40 @@ impl fmt::Display for BinderError {
 }
 
 impl Error for BinderError {}
+
+/// Decodes a raw AIDL reply buffer, classifying `NoException` wire-layout mismatches as
+/// [`BinderError::OemDrift`] rather than panicking or conflating them with transport failures.
+///
+/// # Errors
+/// Returns [`BinderError::Protocol`] if the reply is shorter than 4 bytes,
+/// [`BinderError::RemoteException`] for non-zero Binder status codes, or
+/// [`BinderError::OemDrift`] when `exception == 0` yet `decode` rejects the payload.
+pub fn decode_aidl_reply<T, F>(
+    slice: &[u8],
+    service: &'static str,
+    method: &'static str,
+    decode: F,
+) -> Result<T, BinderError>
+where
+    F: FnOnce(&[u8]) -> Result<T, &'static str>,
+{
+    let Some(code_bytes) = slice.get(0..4) else {
+        return Err(BinderError::Protocol("short Binder reply"));
+    };
+    let exc = i32::from_le_bytes([code_bytes[0], code_bytes[1], code_bytes[2], code_bytes[3]]);
+    if exc != 0 {
+        return Err(BinderError::RemoteException(exc));
+    }
+    decode(slice).map_err(|msg| BinderError::OemDrift {
+        service,
+        method,
+        detail: format!(
+            "{msg} (reply={}B head={})",
+            slice.len(),
+            parcel::hex_preview(slice, 16)
+        ),
+    })
+}
 
 /// Standalone `/dev/binder` session capable of talking to any Android system service.
 pub struct BinderClient {
@@ -694,8 +750,12 @@ impl BinderClient {
 
     /// Runs a strictly read-only probe of `display` (`android.hardware.display.IDisplayManager`).
     ///
+    /// Resilient against OEM transaction-code drift (e.g., Samsung One UI 9 shifting
+    /// `getDisplayIds`): records per-method drift notes in [`DisplayProbe::oem_drift`] while still
+    /// probing `getStableDisplaySize` and `getBrightness` safely.
+    ///
     /// # Errors
-    /// Returns [`BinderError`] if the service is missing, descriptor mismatches, or wire reads fail.
+    /// Returns [`BinderError`] if the service is missing, unreachable, or its descriptor mismatches.
     pub fn probe_display_manager(&self) -> Result<DisplayProbe, BinderError> {
         let handle = self.check_service("display")?;
         let res = (|| {
@@ -704,17 +764,82 @@ impl BinderClient {
             if interface != parcel::DISPLAY_IFACE {
                 return Err(BinderError::Protocol("IDisplayManager interface mismatch"));
             }
-            let display_ids = self.display_get_ids(handle, false)?;
-            let stable_size = self.display_get_stable_size(handle)?;
+            let mut oem_drift = Vec::new();
+            let display_ids = match self.display_get_ids(handle, false) {
+                Ok(ids) => ids,
+                Err(BinderError::OemDrift { method, detail, .. }) => {
+                    oem_drift.push(format!(
+                        "{method}(tx={}): {detail}",
+                        parcel::DISPLAY_GET_DISPLAY_IDS_TX
+                    ));
+                    Vec::new()
+                }
+                Err(BinderError::Protocol(msg)) => {
+                    oem_drift.push(format!(
+                        "getDisplayIds(tx={}): {msg}",
+                        parcel::DISPLAY_GET_DISPLAY_IDS_TX
+                    ));
+                    Vec::new()
+                }
+                Err(BinderError::RemoteException(code)) => {
+                    oem_drift.push(format!(
+                        "getDisplayIds(tx={}): remote exception {code}",
+                        parcel::DISPLAY_GET_DISPLAY_IDS_TX
+                    ));
+                    Vec::new()
+                }
+                Err(err) => return Err(err),
+            };
+            let stable_size = match self.display_get_stable_size(handle) {
+                Ok(sz) => sz,
+                Err(BinderError::OemDrift { method, detail, .. }) => {
+                    oem_drift.push(format!(
+                        "{method}(tx={}): {detail}",
+                        parcel::DISPLAY_GET_STABLE_DISPLAY_SIZE_TX
+                    ));
+                    None
+                }
+                Err(BinderError::Protocol(msg)) => {
+                    oem_drift.push(format!(
+                        "getStableDisplaySize(tx={}): {msg}",
+                        parcel::DISPLAY_GET_STABLE_DISPLAY_SIZE_TX
+                    ));
+                    None
+                }
+                Err(BinderError::RemoteException(code)) => {
+                    oem_drift.push(format!(
+                        "getStableDisplaySize(tx={}): remote exception {code}",
+                        parcel::DISPLAY_GET_STABLE_DISPLAY_SIZE_TX
+                    ));
+                    None
+                }
+                Err(err) => return Err(err),
+            };
             let default_display = display_ids.first().copied().unwrap_or(0);
             let brightness = match self.display_get_brightness(handle, default_display) {
                 Ok(v) if v.is_finite() => Some(v),
                 Ok(_) => {
-                    return Err(BinderError::Protocol(
-                        "IDisplayManager returned non-finite brightness",
+                    oem_drift.push(format!(
+                        "getBrightness(tx={}): non-finite float",
+                        parcel::DISPLAY_GET_BRIGHTNESS_TX
                     ));
+                    None
                 }
                 Err(BinderError::RemoteException(_)) => None,
+                Err(BinderError::OemDrift { method, detail, .. }) => {
+                    oem_drift.push(format!(
+                        "{method}(tx={}): {detail}",
+                        parcel::DISPLAY_GET_BRIGHTNESS_TX
+                    ));
+                    None
+                }
+                Err(BinderError::Protocol(msg)) => {
+                    oem_drift.push(format!(
+                        "getBrightness(tx={}): {msg}",
+                        parcel::DISPLAY_GET_BRIGHTNESS_TX
+                    ));
+                    None
+                }
                 Err(err) => return Err(err),
             };
             Ok(DisplayProbe {
@@ -722,6 +847,60 @@ impl BinderClient {
                 display_ids,
                 stable_size,
                 brightness,
+                oem_drift,
+            })
+        })();
+        self.release_handle(handle);
+        res
+    }
+
+    /// Executes a strictly read-only raw Binder transaction probe against `service` and returns
+    /// the raw reply parcel bytes without attempting AIDL-specific decoding.
+    ///
+    /// If `iface` is empty, queries the live service via `INTERFACE_TRANSACTION` first.
+    /// Any Binder handles returned in the reply are released immediately to avoid refcount leaks.
+    ///
+    /// # Errors
+    /// Returns [`BinderError`] if the service cannot be resolved or the transaction fails.
+    pub fn raw_probe_reply(
+        &self,
+        service: &str,
+        iface: &str,
+        tx_code: u32,
+        req_words: &[i32],
+    ) -> Result<RawProbeReply, BinderError> {
+        let handle = self.check_service(service)?;
+        let res = (|| {
+            let resolved_iface = if iface.is_empty() {
+                self.interface_descriptor(handle)?
+            } else {
+                iface.to_owned()
+            };
+            let mut parcel = parcel::ParcelBuf::new();
+            if tx_code != parcel::PING_TX && tx_code != parcel::INTERFACE_TX {
+                parcel
+                    .write_interface_token(&resolved_iface)
+                    .map_err(BinderError::Protocol)?;
+                for &word in req_words {
+                    parcel.write_i32(word);
+                }
+            }
+            let reply = self.transact(handle, tx_code, 0, &parcel)?;
+            let handle_count = reply.handles.len();
+            for h in reply.handles {
+                self.release_handle(h);
+            }
+            let exception_code = reply
+                .data
+                .get(0..4)
+                .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+            Ok(RawProbeReply {
+                service: service.to_owned(),
+                interface: resolved_iface,
+                tx_code,
+                exception_code,
+                data: reply.data,
+                handle_count,
             })
         })();
         self.release_handle(handle);
@@ -1304,6 +1483,19 @@ pub fn probe_vibrator_manager() -> Result<VibratorProbe, BinderError> {
     BinderClient::open()?.probe_vibrator_manager()
 }
 
+/// Standalone strictly read-only raw Binder transaction probe against `service`.
+///
+/// # Errors
+/// Returns [`BinderError`] if `/dev/binder` or `service` cannot be probed.
+pub fn raw_probe_reply(
+    service: &str,
+    iface: &str,
+    tx_code: u32,
+    req_words: &[i32],
+) -> Result<RawProbeReply, BinderError> {
+    BinderClient::open()?.raw_probe_reply(service, iface, tx_code, req_words)
+}
+
 /// Polls up to two borrowed file descriptors with sub-millisecond precision via `ppoll(2)`.
 ///
 /// # Errors
@@ -1333,7 +1525,68 @@ pub fn poll_fds(
 
 #[cfg(test)]
 mod tests {
-    use super::{BinderClient, BinderError, PollEvents, fill_random, is_supported};
+    use super::{
+        BinderClient, BinderError, PollEvents, decode_aidl_reply, fill_random, is_supported, parcel,
+    };
+
+    #[test]
+    fn decode_aidl_reply_classifies_oneui9_int_array_drift() {
+        let mut drift_buf = parcel::ParcelBuf::new();
+        drift_buf.write_i32(0); // NoException
+        drift_buf.write_i32(0x1234_5678); // bogus int[] length on shifted OEM method
+        let err = decode_aidl_reply(
+            drift_buf.data(),
+            "display",
+            "getDisplayIds",
+            parcel::decode_i32_array_reply,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            BinderError::OemDrift {
+                service: "display",
+                method: "getDisplayIds",
+                ref detail,
+            } if detail.contains("invalid int[] length in parcel")
+                && detail.contains("reply=8B")
+        ));
+
+        let mut exc_buf = parcel::ParcelBuf::new();
+        exc_buf.write_i32(-1);
+        assert_eq!(
+            decode_aidl_reply(
+                exc_buf.data(),
+                "display",
+                "getDisplayIds",
+                parcel::decode_i32_array_reply,
+            ),
+            Err(BinderError::RemoteException(-1))
+        );
+
+        let mut ok_buf = parcel::ParcelBuf::new();
+        ok_buf.write_i32(0);
+        ok_buf.write_i32(1);
+        ok_buf.write_i32(0);
+        assert_eq!(
+            decode_aidl_reply(
+                ok_buf.data(),
+                "display",
+                "getDisplayIds",
+                parcel::decode_i32_array_reply,
+            ),
+            Ok(vec![0])
+        );
+
+        assert_eq!(
+            decode_aidl_reply(
+                &[0, 0],
+                "display",
+                "getDisplayIds",
+                parcel::decode_i32_array_reply,
+            ),
+            Err(BinderError::Protocol("short Binder reply"))
+        );
+    }
 
     #[test]
     fn fill_random_produces_non_trivial_entropy() {

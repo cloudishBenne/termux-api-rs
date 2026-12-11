@@ -1,4 +1,5 @@
 use std::env;
+use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, IsTerminal};
 use std::path::PathBuf;
@@ -6,7 +7,8 @@ use std::process::{Command, ExitCode};
 use std::time::Instant;
 
 use termux_binder::{
-    AudioProbe, BinderClient, BinderError, DisplayProbe, ServiceHandle, VibratorProbe,
+    AudioProbe, BinderClient, BinderError, DisplayProbe, RawProbeReply, ServiceHandle,
+    VibratorProbe, parcel,
 };
 
 const DOCTOR_WAKE_TAG: &str = "termux-api-rs:doctor";
@@ -38,15 +40,23 @@ const CORE_SERVICES: &[ServiceSpec] = &[
     },
 ];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DumpParcelArgs {
+    pub service: String,
+    pub code: Option<u32>,
+    pub words: Vec<i32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DoctorMode {
     Full,
     Status,
     Json,
+    DumpParcel(DumpParcelArgs),
     Help,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DoctorOptions {
     pub mode: DoctorMode,
     pub no_color: bool,
@@ -62,6 +72,7 @@ pub struct TermCaps {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProbeState {
     Ok,
+    OemDrift,
     Drift,
 }
 
@@ -74,6 +85,59 @@ pub struct ProbeResult {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProbeSummary<'a> {
+    pub core_ok: bool,
+    pub all_ok: bool,
+    pub core_failed: Vec<&'a ProbeResult>,
+    pub ext_failed: Vec<&'a ProbeResult>,
+    pub oem_drift: Vec<&'a ProbeResult>,
+}
+
+#[must_use]
+pub fn is_core_probe(name: &str) -> bool {
+    matches!(
+        name,
+        "binder_open"
+            | "service_activity"
+            | "service_clipboard"
+            | "service_power"
+            | "iclipboard_read"
+            | "ipower_wakelock"
+    )
+}
+
+#[must_use]
+pub fn summarize_probes(probes: &[ProbeResult]) -> ProbeSummary<'_> {
+    let mut core_count = 0_usize;
+    let mut core_failed = Vec::new();
+    let mut ext_failed = Vec::new();
+    let mut oem_drift = Vec::new();
+    for p in probes {
+        if is_core_probe(p.name) {
+            core_count += 1;
+            if p.state != ProbeState::Ok {
+                core_failed.push(p);
+            }
+        } else {
+            match p.state {
+                ProbeState::Ok => {}
+                ProbeState::OemDrift => oem_drift.push(p),
+                ProbeState::Drift => ext_failed.push(p),
+            }
+        }
+    }
+    let core_ok = core_count > 0 && core_failed.is_empty();
+    let all_ok = core_ok && ext_failed.is_empty() && oem_drift.is_empty();
+    ProbeSummary {
+        core_ok,
+        all_ok,
+        core_failed,
+        ext_failed,
+        oem_drift,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StampStatus {
     Initial,
     Unchanged,
@@ -81,14 +145,63 @@ pub enum StampStatus {
     Unavailable,
 }
 
+fn parse_tx_code(raw: &str) -> Result<u32, String> {
+    let parsed = if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
+        u32::from_str_radix(hex, 16)
+    } else {
+        raw.parse::<u32>()
+    }
+    .map_err(|_| format!("doctor: invalid --code value {raw:?}"))?;
+    if !(1..=512).contains(&parsed) {
+        return Err(format!(
+            "doctor: --code {parsed} out of safe AIDL probe range (1..=512)"
+        ));
+    }
+    Ok(parsed)
+}
+
 pub fn parse_doctor_args(args: &[String]) -> Result<DoctorOptions, String> {
     let mut mode = DoctorMode::Full;
     let mut no_color = false;
-    for arg in args {
-        match arg.as_str() {
+    let mut dump_service: Option<String> = None;
+    let mut dump_code: Option<u32> = None;
+    let mut dump_words: Vec<i32> = Vec::new();
+    let mut i = 0_usize;
+    while i < args.len() {
+        match args[i].as_str() {
             "--status" => mode = DoctorMode::Status,
             "--json" => mode = DoctorMode::Json,
             "--no-color" => no_color = true,
+            "--dump-parcel" => {
+                let svc = args
+                    .get(i + 1)
+                    .filter(|s| !s.is_empty() && !s.starts_with('-'))
+                    .ok_or_else(|| {
+                        "doctor: --dump-parcel requires a service name (e.g. display)".to_owned()
+                    })?;
+                dump_service = Some(svc.clone());
+                i += 1;
+            }
+            "--code" => {
+                let raw = args
+                    .get(i + 1)
+                    .ok_or_else(|| "doctor: --code requires a transaction number".to_owned())?;
+                dump_code = Some(parse_tx_code(raw)?);
+                i += 1;
+            }
+            "--arg" => {
+                if dump_words.len() >= 4 {
+                    return Err("doctor: at most 4 --arg words allowed".to_owned());
+                }
+                let raw = args
+                    .get(i + 1)
+                    .ok_or_else(|| "doctor: --arg requires an i32 value".to_owned())?;
+                let val = raw
+                    .parse::<i32>()
+                    .map_err(|_| format!("doctor: invalid --arg integer {raw:?}"))?;
+                dump_words.push(val);
+                i += 1;
+            }
             "-h" | "--help" => {
                 return Ok(DoctorOptions {
                     mode: DoctorMode::Help,
@@ -97,6 +210,19 @@ pub fn parse_doctor_args(args: &[String]) -> Result<DoctorOptions, String> {
             }
             other => return Err(format!("doctor: unknown option {other}")),
         }
+        i += 1;
+    }
+    if let Some(service) = dump_service {
+        if mode != DoctorMode::Full {
+            return Err("doctor: --dump-parcel cannot be combined with --status/--json".to_owned());
+        }
+        mode = DoctorMode::DumpParcel(DumpParcelArgs {
+            service,
+            code: dump_code,
+            words: dump_words,
+        });
+    } else if dump_code.is_some() || !dump_words.is_empty() {
+        return Err("doctor: --code/--arg require --dump-parcel <service>".to_owned());
     }
     Ok(DoctorOptions { mode, no_color })
 }
@@ -209,26 +335,39 @@ pub fn wrap_hanging(
 
 /// Formats `doctor --status` lines for 44-column mobile portrait terminals.
 ///
-/// The primary healthy line is exactly 39 characters:
-/// `✓ termux-api-rs: binder ok (Clip+Power)` (or `+ ...` under `TERM=dumb`).
+/// The primary healthy line is at most 39 characters:
+/// - `✓ termux-api-rs: binder ok (Clip+Power)` (39 chars) when all probes pass
+/// - `✓ termux-api-rs: core ok (OEM drift)` (36 chars) when core is healthy and optional AIDL drifted
+///
 /// Any continuation or drift detail lines use a 2-space hanging indent.
 #[must_use]
 pub fn format_status_lines(
-    all_ok: bool,
+    core_ok: bool,
     failed: &[&ProbeResult],
+    oem_drift: &[&ProbeResult],
     stamp: &StampStatus,
     caps: TermCaps,
 ) -> Vec<String> {
     let status_width = caps.width.min(DEFAULT_PORTRAIT_WIDTH);
     let mut lines = Vec::new();
 
-    if all_ok {
+    if core_ok {
         let icon = if caps.ascii { "+" } else { "✓" };
-        let plain = format!("{icon} termux-api-rs: binder ok (Clip+Power)");
+        let plain = if oem_drift.is_empty() {
+            format!("{icon} termux-api-rs: binder ok (Clip+Power)")
+        } else {
+            format!("{icon} termux-api-rs: core ok (OEM drift)")
+        };
+        let color_code = if oem_drift.is_empty() { "32" } else { "33" };
         if caps.color {
-            lines.push(format!("\x1b[32m{plain}\x1b[0m"));
+            lines.push(format!("\x1b[{color_code}m{plain}\x1b[0m"));
         } else {
             lines.push(plain);
+        }
+        if !oem_drift.is_empty() {
+            let names: Vec<&str> = oem_drift.iter().map(|p| p.name).collect();
+            let text = format!("oem_drift: {}", names.join(", "));
+            lines.extend(wrap_hanging("  ", "  ", &text, status_width));
         }
         if matches!(stamp, StampStatus::Updated { .. }) {
             lines.extend(wrap_hanging(
@@ -285,11 +424,21 @@ pub fn format_full_lines(
     } else {
         "not installed"
     };
+    let summary = summarize_probes(probes);
+    let core_label = if summary.core_ok && summary.oem_drift.is_empty() {
+        "ok".to_owned()
+    } else if summary.core_ok {
+        let drift_names: Vec<&str> = summary.oem_drift.iter().map(|p| p.name).collect();
+        format!("ok (oem_drift: {})", drift_names.join(", "))
+    } else {
+        "drift".to_owned()
+    };
 
     lines.push(format!(
         "termux-api-rs {} doctor ({total_us} us)",
         env!("CARGO_PKG_VERSION")
     ));
+    lines.extend(format_kv_field("core.status", &core_label, caps.width));
     lines.extend(format_kv_field("os.fingerprint", fp, caps.width));
     lines.extend(format_kv_field("security.patch", patch, caps.width));
     lines.extend(format_kv_field("build.stamp", &stamp_label, caps.width));
@@ -297,13 +446,15 @@ pub fn format_full_lines(
     lines.push("  probes:".to_owned());
 
     for p in probes {
-        let (icon, color_code) = match (p.state, caps.ascii) {
+        let (prefix, color_code) = match (p.state, caps.ascii) {
             (ProbeState::Ok, false) => ("✓", "32"),
             (ProbeState::Ok, true) => ("+", "32"),
+            (ProbeState::OemDrift, false) => ("⚠ [DRIFT]", "33"),
+            (ProbeState::OemDrift, true) => ("! [DRIFT]", "33"),
             (ProbeState::Drift, false) => ("✗", "31"),
             (ProbeState::Drift, true) => ("x", "31"),
         };
-        let header_plain = format!("{icon} {} ({} us)", p.name, p.elapsed_us);
+        let header_plain = format!("{prefix} {} ({} us)", p.name, p.elapsed_us);
         if caps.color {
             lines.push(format!("    \x1b[{color_code}m{header_plain}\x1b[0m"));
         } else {
@@ -518,10 +669,19 @@ pub fn format_display_probe_detail(probe: &DisplayProbe) -> String {
     let bright = probe
         .brightness
         .map_or_else(|| "bright=n/a".to_owned(), |b| format!("bright={b:.2}"));
-    format!(
-        "{} (ids={:?} {size} {bright})",
-        probe.interface, probe.display_ids
-    )
+    if probe.oem_drift.is_empty() {
+        format!(
+            "{} (ids={:?} {size} {bright})",
+            probe.interface, probe.display_ids
+        )
+    } else {
+        format!(
+            "{} (ids={:?} {size} {bright} oem_drift=[{}])",
+            probe.interface,
+            probe.display_ids,
+            probe.oem_drift.join("; ")
+        )
+    }
 }
 
 #[must_use]
@@ -532,11 +692,32 @@ pub fn format_vibrator_probe_detail(probe: &VibratorProbe) -> String {
     )
 }
 
+#[must_use]
+pub fn classify_optional_probe_error(err: &BinderError) -> (ProbeState, String) {
+    match err {
+        BinderError::OemDrift { .. } | BinderError::Protocol(_) => {
+            (ProbeState::OemDrift, format!("oem_drift: {err}"))
+        }
+        other => (ProbeState::Drift, format!("probe failed: {other}")),
+    }
+}
+
+#[must_use]
+pub fn classify_display_probe_result(
+    res: &Result<DisplayProbe, BinderError>,
+) -> (ProbeState, String) {
+    match res {
+        Ok(p) if p.oem_drift.is_empty() => (ProbeState::Ok, format_display_probe_detail(p)),
+        Ok(p) => (ProbeState::OemDrift, format_display_probe_detail(p)),
+        Err(err) => classify_optional_probe_error(err),
+    }
+}
+
 fn probe_audio(client: &BinderClient) -> ProbeResult {
     let t = Instant::now();
     let (state, detail) = match client.probe_audio_service() {
         Ok(p) => (ProbeState::Ok, format_audio_probe_detail(&p)),
-        Err(err) => (ProbeState::Drift, format!("probe failed: {err}")),
+        Err(err) => classify_optional_probe_error(&err),
     };
     ProbeResult {
         name: "iaudio_service",
@@ -548,10 +729,7 @@ fn probe_audio(client: &BinderClient) -> ProbeResult {
 
 fn probe_display(client: &BinderClient) -> ProbeResult {
     let t = Instant::now();
-    let (state, detail) = match client.probe_display_manager() {
-        Ok(p) => (ProbeState::Ok, format_display_probe_detail(&p)),
-        Err(err) => (ProbeState::Drift, format!("probe failed: {err}")),
-    };
+    let (state, detail) = classify_display_probe_result(&client.probe_display_manager());
     ProbeResult {
         name: "idisplay_manager",
         state,
@@ -564,7 +742,7 @@ fn probe_vibrator(client: &BinderClient) -> ProbeResult {
     let t = Instant::now();
     let (state, detail) = match client.probe_vibrator_manager() {
         Ok(p) => (ProbeState::Ok, format_vibrator_probe_detail(&p)),
-        Err(err) => (ProbeState::Drift, format!("probe failed: {err}")),
+        Err(err) => classify_optional_probe_error(&err),
     };
     ProbeResult {
         name: "ivibrator_manager",
@@ -658,19 +836,28 @@ fn update_stamp_if_healthy(all_ok: bool, fingerprint: Option<&str>) -> StampStat
     status
 }
 
-fn print_status(all_ok: bool, failed: &[&ProbeResult], stamp: &StampStatus, caps: TermCaps) {
-    for line in format_status_lines(all_ok, failed, stamp, caps) {
+fn print_status(summary: &ProbeSummary<'_>, stamp: &StampStatus, caps: TermCaps) {
+    for line in format_status_lines(
+        summary.core_ok,
+        &summary.core_failed,
+        &summary.oem_drift,
+        stamp,
+        caps,
+    ) {
         println!("{line}");
     }
 }
 
-fn print_json(
-    all_ok: bool,
+/// Formats `doctor --json` output including `core_ok` and `oem_drift` summary fields.
+#[must_use]
+pub fn format_json(
     total_us: u64,
     fingerprint: Option<&str>,
     stamp: &StampStatus,
+    builtin_installed: bool,
     probes: &[ProbeResult],
-) {
+) -> String {
+    let summary = summarize_probes(probes);
     let fp_json =
         fingerprint.map_or_else(|| "null".to_owned(), |s| format!("\"{}\"", json_escape(s)));
     let stamp_str = match stamp {
@@ -679,12 +866,17 @@ fn print_json(
         StampStatus::Updated { .. } => "updated",
         StampStatus::Unavailable => "unavailable",
     };
+    let drift_items: Vec<String> = summary
+        .oem_drift
+        .iter()
+        .map(|p| format!("\"{}\"", json_escape(p.name)))
+        .collect();
     let mut items = Vec::with_capacity(probes.len());
     for p in probes {
-        let st = if p.state == ProbeState::Ok {
-            "ok"
-        } else {
-            "drift"
+        let st = match p.state {
+            ProbeState::Ok => "ok",
+            ProbeState::OemDrift => "oem_drift",
+            ProbeState::Drift => "drift",
         };
         items.push(format!(
             "{{\"name\":\"{}\",\"status\":\"{st}\",\"elapsed_us\":{},\"detail\":\"{}\"}}",
@@ -693,10 +885,30 @@ fn print_json(
             json_escape(&p.detail)
         ));
     }
-    println!(
-        "{{\"ok\":{all_ok},\"total_us\":{total_us},\"fingerprint\":{fp_json},\"stamp\":\"{stamp_str}\",\"bash_builtin\":{},\"probes\":[{}]}}",
-        bash_builtin_installed(),
+    format!(
+        "{{\"ok\":{},\"core_ok\":{},\"oem_drift\":[{}],\"total_us\":{total_us},\"fingerprint\":{fp_json},\"stamp\":\"{stamp_str}\",\"bash_builtin\":{builtin_installed},\"probes\":[{}]}}",
+        summary.all_ok,
+        summary.core_ok,
+        drift_items.join(","),
         items.join(",")
+    )
+}
+
+fn print_json(
+    total_us: u64,
+    fingerprint: Option<&str>,
+    stamp: &StampStatus,
+    probes: &[ProbeResult],
+) {
+    println!(
+        "{}",
+        format_json(
+            total_us,
+            fingerprint,
+            stamp,
+            bash_builtin_installed(),
+            probes,
+        )
     );
 }
 
@@ -721,43 +933,203 @@ fn print_full(
     }
 }
 
+/// Resolves a `--dump-parcel` service alias into `(service_name, iface, tx_code, req_words)`.
+#[must_use]
+pub fn resolve_dump_target(args: &DumpParcelArgs) -> (&str, &str, u32, Vec<i32>) {
+    let (service, iface, default_code, default_words): (&str, &str, u32, &[i32]) =
+        match args.service.as_str() {
+            "display" => (
+                "display",
+                parcel::DISPLAY_IFACE,
+                parcel::DISPLAY_GET_DISPLAY_IDS_TX,
+                &[0],
+            ),
+            "audio" => (
+                "audio",
+                parcel::AUDIO_IFACE,
+                parcel::AUDIO_GET_STREAM_VOLUME_TX,
+                &[parcel::AUDIO_STREAM_MUSIC],
+            ),
+            "vibrator" | "vibrator_manager" => (
+                "vibrator_manager",
+                parcel::VIBRATOR_IFACE,
+                parcel::VIBRATOR_GET_IDS_TX,
+                &[],
+            ),
+            "clipboard" => (
+                "clipboard",
+                parcel::CLIPBOARD_IFACE,
+                parcel::INTERFACE_TX,
+                &[],
+            ),
+            "power" => ("power", parcel::POWER_IFACE, parcel::INTERFACE_TX, &[]),
+            other => (other, "", parcel::INTERFACE_TX, &[]),
+        };
+    let tx_code = args.code.unwrap_or(default_code);
+    let words = if !args.words.is_empty() {
+        args.words.clone()
+    } else if args.code.is_none()
+        || (service == "display" && tx_code == parcel::DISPLAY_GET_DISPLAY_IDS_TX)
+    {
+        default_words.to_vec()
+    } else {
+        Vec::new()
+    };
+    (service, iface, tx_code, words)
+}
+
+fn extract_utf16_preview(data: &[u8]) -> Option<String> {
+    let mut best = String::new();
+    let mut cur = String::new();
+    for pair in data.chunks_exact(2) {
+        let u = u16::from_le_bytes([pair[0], pair[1]]);
+        if (0x20..=0x7E).contains(&u) {
+            if let Some(ch) = char::from_u32(u32::from(u)) {
+                cur.push(ch);
+            }
+        } else {
+            if cur.len() > best.len() {
+                best.clone_from(&cur);
+            }
+            cur.clear();
+        }
+    }
+    if cur.len() > best.len() {
+        best = cur;
+    }
+    if best.len() >= 4 {
+        if best.len() > 80 {
+            best.truncate(80);
+            best.push_str("...");
+        }
+        Some(best)
+    } else {
+        None
+    }
+}
+
+/// Formats a read-only [`RawProbeReply`] as status + canonical hex/ASCII + i32 words + UTF-16 preview.
+#[must_use]
+pub fn format_parcel_dump(reply: &RawProbeReply) -> Vec<String> {
+    let mut lines = Vec::new();
+    lines.push(format!(
+        "parcel dump: service={} tx={} (0x{:x})",
+        reply.service, reply.tx_code, reply.tx_code
+    ));
+    lines.push(format!("  interface: {}", reply.interface));
+    let exc_label = match reply.exception_code {
+        Some(0) => "0 (NoException)".to_owned(),
+        Some(code) => format!("{code} (RemoteException)"),
+        None => "none (short/empty)".to_owned(),
+    };
+    lines.push(format!(
+        "  status: exception={exc_label} bytes={} handles={}",
+        reply.data.len(),
+        reply.handle_count
+    ));
+    lines.push("  hex:".to_owned());
+    let limit = reply.data.len().min(256);
+    if limit == 0 {
+        lines.push("    (empty)".to_owned());
+    } else {
+        for (row_idx, chunk) in reply.data[..limit].chunks(16).enumerate() {
+            let mut hex_part = String::with_capacity(50);
+            let mut ascii_part = String::with_capacity(16);
+            for (i, &b) in chunk.iter().enumerate() {
+                if i == 8 {
+                    hex_part.push(' ');
+                }
+                let _ = write!(hex_part, "{b:02x} ");
+                ascii_part.push(if b.is_ascii_graphic() || b == b' ' {
+                    char::from(b)
+                } else {
+                    '.'
+                });
+            }
+            lines.push(format!(
+                "    {:04x}: {:<49} |{ascii_part}|",
+                row_idx * 16,
+                hex_part.trim_end()
+            ));
+        }
+        if reply.data.len() > limit {
+            lines.push(format!(
+                "    ... ({} more bytes omitted)",
+                reply.data.len() - limit
+            ));
+        }
+    }
+
+    let words: Vec<i32> = reply
+        .data
+        .chunks_exact(4)
+        .take(16)
+        .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    lines.push(format!("  words (i32 LE): {words:?}"));
+    match extract_utf16_preview(&reply.data) {
+        Some(preview) => lines.push(format!("  utf16 preview: {preview:?}")),
+        None => lines.push("  utf16 preview: (none)".to_owned()),
+    }
+    lines
+}
+
+fn run_dump_parcel(args: &DumpParcelArgs) -> ExitCode {
+    let (service, iface, tx_code, words) = resolve_dump_target(args);
+    match termux_binder::raw_probe_reply(service, iface, tx_code, &words) {
+        Ok(reply) => {
+            for line in format_parcel_dump(&reply) {
+                println!("{line}");
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("doctor --dump-parcel {service} (tx={tx_code}) failed: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 pub fn run_doctor(args: &[String]) -> ExitCode {
     let opts = match parse_doctor_args(args) {
         Ok(o) => o,
         Err(err) => {
-            eprintln!("{err}\nUsage: termux-api-rs doctor [--status | --json] [--no-color]");
+            eprintln!(
+                "{err}\nUsage: termux-api-rs doctor [--status | --json | --dump-parcel <svc> [--code <N>] [--arg <i32>]] [--no-color]"
+            );
             return ExitCode::from(2);
         }
     };
 
     if opts.mode == DoctorMode::Help {
         println!(
-            "Usage: termux-api-rs doctor [--status | --json] [--no-color]\nVerify Android /dev/binder AIDL compatibility and detect OS update drift."
+            "Usage: termux-api-rs doctor [--status | --json | --dump-parcel <svc> [--code <N>] [--arg <i32>]] [--no-color]\nVerify Android /dev/binder AIDL compatibility and detect OS update drift."
         );
         return ExitCode::SUCCESS;
+    }
+
+    if let DoctorMode::DumpParcel(dump_args) = &opts.mode {
+        return run_dump_parcel(dump_args);
     }
 
     let caps = detect_term_caps(opts.no_color);
     let total_start = Instant::now();
     let include_extended = opts.mode != DoctorMode::Status;
     let probes = run_probes(include_extended);
-    let all_ok = probes.iter().all(|p| p.state == ProbeState::Ok);
-    let failed: Vec<&ProbeResult> = probes
-        .iter()
-        .filter(|p| p.state != ProbeState::Ok)
-        .collect();
+    let summary = summarize_probes(&probes);
+    let healthy_for_stamp = summary.core_ok && summary.ext_failed.is_empty();
     let fingerprint = read_os_fingerprint();
-    let stamp = update_stamp_if_healthy(all_ok, fingerprint.as_deref());
+    let stamp = update_stamp_if_healthy(healthy_for_stamp, fingerprint.as_deref());
     let total_us = elapsed_us(total_start);
 
     match opts.mode {
-        DoctorMode::Help => unreachable!(),
-        DoctorMode::Status => print_status(all_ok, &failed, &stamp, caps),
-        DoctorMode::Json => print_json(all_ok, total_us, fingerprint.as_deref(), &stamp, &probes),
+        DoctorMode::Help | DoctorMode::DumpParcel(_) => unreachable!(),
+        DoctorMode::Status => print_status(&summary, &stamp, caps),
+        DoctorMode::Json => print_json(total_us, fingerprint.as_deref(), &stamp, &probes),
         DoctorMode::Full => print_full(total_us, fingerprint.as_deref(), &stamp, &probes, caps),
     }
 
-    if all_ok {
+    if healthy_for_stamp {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
@@ -767,13 +1139,16 @@ pub fn run_doctor(args: &[String]) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::{
-        DoctorMode, DoctorOptions, ProbeResult, ProbeState, StampStatus, TermCaps,
-        classify_clipboard_probe_error, detect_term_caps_from, evaluate_build_stamp,
-        format_audio_probe_detail, format_display_probe_detail, format_full_lines,
-        format_status_lines, format_vibrator_probe_detail, json_escape, parse_doctor_args,
-        wrap_hanging,
+        DoctorMode, DoctorOptions, DumpParcelArgs, ProbeResult, ProbeState, StampStatus, TermCaps,
+        classify_clipboard_probe_error, classify_display_probe_result, detect_term_caps_from,
+        evaluate_build_stamp, format_audio_probe_detail, format_display_probe_detail,
+        format_full_lines, format_json, format_parcel_dump, format_status_lines,
+        format_vibrator_probe_detail, json_escape, parse_doctor_args, resolve_dump_target,
+        summarize_probes, wrap_hanging,
     };
-    use termux_binder::{AudioProbe, BinderError, DisplayProbe, VibratorProbe};
+    use termux_binder::{
+        AudioProbe, BinderError, DisplayProbe, RawProbeReply, VibratorProbe, parcel,
+    };
 
     #[test]
     fn extended_aidl_probe_formatters_render_compact_details() {
@@ -793,6 +1168,7 @@ mod tests {
             display_ids: vec![0],
             stable_size: Some((1080, 2400)),
             brightness: None,
+            oem_drift: Vec::new(),
         };
         assert_eq!(
             format_display_probe_detail(&display),
@@ -811,7 +1187,7 @@ mod tests {
     }
 
     #[test]
-    fn doctor_arg_parser_handles_modes_no_color_and_rejects_unknown_flags() {
+    fn doctor_arg_parser_handles_modes_no_color_dump_parcel_and_rejects_unknown_flags() {
         let s = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<String>>();
         assert_eq!(
             parse_doctor_args(&s(&[])).ok(),
@@ -835,6 +1211,36 @@ mod tests {
             })
         );
         assert_eq!(
+            parse_doctor_args(&s(&["--dump-parcel", "display", "--code", "2"])).ok(),
+            Some(DoctorOptions {
+                mode: DoctorMode::DumpParcel(DumpParcelArgs {
+                    service: "display".to_owned(),
+                    code: Some(2),
+                    words: Vec::new(),
+                }),
+                no_color: false,
+            })
+        );
+        assert_eq!(
+            parse_doctor_args(&s(&[
+                "--dump-parcel",
+                "display",
+                "--code",
+                "0x2",
+                "--arg",
+                "0"
+            ]))
+            .ok(),
+            Some(DoctorOptions {
+                mode: DoctorMode::DumpParcel(DumpParcelArgs {
+                    service: "display".to_owned(),
+                    code: Some(2),
+                    words: vec![0],
+                }),
+                no_color: false,
+            })
+        );
+        assert_eq!(
             parse_doctor_args(&s(&["-h"])).ok(),
             Some(DoctorOptions {
                 mode: DoctorMode::Help,
@@ -842,6 +1248,10 @@ mod tests {
             })
         );
         assert!(parse_doctor_args(&s(&["--bogus"])).is_err());
+        assert!(parse_doctor_args(&s(&["--dump-parcel"])).is_err());
+        assert!(parse_doctor_args(&s(&["--code", "2"])).is_err());
+        assert!(parse_doctor_args(&s(&["--dump-parcel", "display", "--code", "0"])).is_err());
+        assert!(parse_doctor_args(&s(&["--dump-parcel", "display", "--json"])).is_err());
     }
 
     #[test]
@@ -875,7 +1285,7 @@ mod tests {
             ascii: false,
             width: 44,
         };
-        let lines = format_status_lines(true, &[], &StampStatus::Unchanged, caps);
+        let lines = format_status_lines(true, &[], &[], &StampStatus::Unchanged, caps);
         assert_eq!(lines, vec!["✓ termux-api-rs: binder ok (Clip+Power)"]);
         assert_eq!(lines[0].chars().count(), 39);
 
@@ -884,12 +1294,13 @@ mod tests {
             ascii: true,
             width: 44,
         };
-        let dumb_lines = format_status_lines(true, &[], &StampStatus::Unchanged, dumb);
+        let dumb_lines = format_status_lines(true, &[], &[], &StampStatus::Unchanged, dumb);
         assert_eq!(dumb_lines, vec!["+ termux-api-rs: binder ok (Clip+Power)"]);
         assert_eq!(dumb_lines[0].chars().count(), 39);
 
         let updated = format_status_lines(
             true,
+            &[],
             &[],
             &StampStatus::Updated {
                 previous: "old".to_owned(),
@@ -900,6 +1311,170 @@ mod tests {
         assert_eq!(updated[0].chars().count(), 39);
         assert!(updated[1].starts_with("  "));
         assert!(updated[1].chars().count() <= 44);
+    }
+
+    fn sample_oneui9_probes(disp_state: ProbeState, disp_detail: String) -> Vec<ProbeResult> {
+        let ok = |name: &'static str, us: u64, detail: &str| ProbeResult {
+            name,
+            state: ProbeState::Ok,
+            elapsed_us: us,
+            detail: detail.to_owned(),
+        };
+        vec![
+            ok("binder_open", 72, "/dev/binder v8 mmap ready"),
+            ok("service_activity", 60, "android.app.IActivityManager"),
+            ok("service_clipboard", 55, "android.content.IClipboard"),
+            ok("service_power", 67, "android.os.IPowerManager"),
+            ok("iclipboard_read", 120, "null clip"),
+            ok(
+                "ipower_wakelock",
+                190,
+                "acquireWakeLock + releaseWakeLock verified",
+            ),
+            ok(
+                "iaudio_service",
+                532,
+                "android.media.IAudioService (music=5/15 ringer=2)",
+            ),
+            ProbeResult {
+                name: "idisplay_manager",
+                state: disp_state,
+                elapsed_us: 110,
+                detail: disp_detail,
+            },
+            ok(
+                "ivibrator_manager",
+                159,
+                "android.os.IVibratorManagerService (ids=[0] caps=0x1)",
+            ),
+        ]
+    }
+
+    #[test]
+    fn oneui9_display_oem_drift_preserves_core_ok_across_status_full_and_json() {
+        let mut raw = parcel::ParcelBuf::new();
+        raw.write_i32(0);
+        raw.write_i32(0x0042_0001);
+        let drift_err = termux_binder::decode_aidl_reply(
+            raw.data(),
+            "display",
+            "getDisplayIds",
+            parcel::decode_i32_array_reply,
+        )
+        .unwrap_err();
+        let (st, detail) = classify_display_probe_result(&Err(drift_err));
+        assert_eq!(st, ProbeState::OemDrift);
+        assert!(detail.contains("oem_drift"));
+        assert!(detail.contains("invalid int[] length in parcel"));
+
+        let partial_probe = DisplayProbe {
+            interface: parcel::DISPLAY_IFACE.to_owned(),
+            display_ids: Vec::new(),
+            stable_size: Some((1440, 3120)),
+            brightness: Some(0.45),
+            oem_drift: vec!["getDisplayIds(tx=2): invalid int[] length in parcel".to_owned()],
+        };
+        let (disp_state, disp_detail) = classify_display_probe_result(&Ok(partial_probe));
+        assert_eq!(disp_state, ProbeState::OemDrift);
+        assert!(disp_detail.contains("1440x3120"));
+        assert!(disp_detail.contains("oem_drift=[getDisplayIds(tx=2)"));
+
+        let probes = sample_oneui9_probes(disp_state, disp_detail);
+        let summary = summarize_probes(&probes);
+        assert!(summary.core_ok);
+        assert!(!summary.all_ok);
+        assert_eq!(summary.core_failed.len(), 0);
+        assert_eq!(summary.ext_failed.len(), 0);
+        assert_eq!(summary.oem_drift.len(), 1);
+        assert_eq!(summary.oem_drift[0].name, "idisplay_manager");
+
+        let caps = TermCaps {
+            color: false,
+            ascii: false,
+            width: 44,
+        };
+        let status_lines = format_status_lines(
+            summary.core_ok,
+            &summary.core_failed,
+            &summary.oem_drift,
+            &StampStatus::Unchanged,
+            caps,
+        );
+        assert_eq!(status_lines[0], "✓ termux-api-rs: core ok (OEM drift)");
+        assert!(status_lines[0].chars().count() <= 39);
+        assert!(status_lines[1].contains("oem_drift: idisplay_manager"));
+
+        let full_lines = format_full_lines(
+            7280,
+            Some("samsung/s25u:17/ONEUI9"),
+            Some("2026-12-05"),
+            &StampStatus::Unchanged,
+            false,
+            &probes,
+            caps,
+        );
+        assert!(
+            full_lines
+                .iter()
+                .any(|l| l.contains("[DRIFT] idisplay_manager"))
+        );
+        assert!(
+            full_lines
+                .iter()
+                .any(|l| l.contains("oem_drift: idisplay_manager"))
+        );
+
+        let json = format_json(
+            7280,
+            Some("samsung/s25u:17/ONEUI9"),
+            &StampStatus::Unchanged,
+            false,
+            &probes,
+        );
+        assert!(json.contains("\"ok\":false"));
+        assert!(json.contains("\"core_ok\":true"));
+        assert!(json.contains("\"oem_drift\":[\"idisplay_manager\"]"));
+        assert!(json.contains("\"name\":\"idisplay_manager\",\"status\":\"oem_drift\""));
+    }
+
+    #[test]
+    fn dump_parcel_target_resolution_and_formatter_cover_hex_words_and_utf16() {
+        let dump_args = DumpParcelArgs {
+            service: "display".to_owned(),
+            code: None,
+            words: Vec::new(),
+        };
+        let (svc, iface, code, words) = resolve_dump_target(&dump_args);
+        assert_eq!(svc, "display");
+        assert_eq!(iface, parcel::DISPLAY_IFACE);
+        assert_eq!(code, parcel::DISPLAY_GET_DISPLAY_IDS_TX);
+        assert_eq!(words, vec![0]);
+
+        let mut payload = parcel::ParcelBuf::new();
+        payload.write_i32(0); // NoException
+        payload.write_string16("OneUI9Test").expect("s16");
+        let reply = RawProbeReply {
+            service: "display".to_owned(),
+            interface: parcel::DISPLAY_IFACE.to_owned(),
+            tx_code: 2,
+            exception_code: Some(0),
+            data: payload.data().to_vec(),
+            handle_count: 0,
+        };
+        let lines = format_parcel_dump(&reply);
+        assert!(lines[0].contains("service=display tx=2"));
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("exception=0 (NoException)"))
+        );
+        assert!(lines.iter().any(|l| l.contains("0000: 00 00 00 00")));
+        assert!(lines.iter().any(|l| l.contains("words (i32 LE): [0, 10")));
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("utf16 preview: \"OneUI9Test\""))
+        );
     }
 
     #[test]
@@ -924,6 +1499,7 @@ mod tests {
         let lines = format_status_lines(
             false,
             &[&p1, &p2],
+            &[],
             &StampStatus::Updated {
                 previous: "prev".to_owned(),
             },

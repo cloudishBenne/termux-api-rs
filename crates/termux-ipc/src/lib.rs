@@ -456,9 +456,10 @@ mod android {
 
     fn classify_binder_err<T>(err: BinderError) -> BinderAttempt<T> {
         match err {
-            BinderError::Unsupported | BinderError::Unavailable(_) | BinderError::Protocol(_) => {
-                BinderAttempt::FallbackToCmd
-            }
+            BinderError::Unsupported
+            | BinderError::Unavailable(_)
+            | BinderError::Protocol(_)
+            | BinderError::OemDrift { .. } => BinderAttempt::FallbackToCmd,
             BinderError::CommandFailed(msg) => {
                 BinderAttempt::Done(Err(IpcError::CommandFailed(msg)))
             }
@@ -1174,7 +1175,10 @@ mod android {
                 BinderAttempt::Done(Ok(()))
             }
             Err(
-                BinderError::Unsupported | BinderError::Unavailable(_) | BinderError::Protocol(_),
+                BinderError::Unsupported
+                | BinderError::Unavailable(_)
+                | BinderError::Protocol(_)
+                | BinderError::OemDrift { .. },
             ) => BinderAttempt::FallbackToCmd,
             Err(BinderError::CommandFailed(msg)) => {
                 BinderAttempt::Done(Err(IpcError::CommandFailed(msg)))

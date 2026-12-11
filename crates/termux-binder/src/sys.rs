@@ -885,6 +885,8 @@ impl RawBinderClient {
     fn transact_decode<T, F>(
         &self,
         handle: ServiceHandle,
+        service: &'static str,
+        method: &'static str,
         code: u32,
         parcel: &ParcelBuf,
         decode: F,
@@ -895,20 +897,7 @@ impl RawBinderClient {
         let reply = self.transact_raw(handle, code, 0, parcel)?;
         let res = self
             .mmap_slice(reply.data_buffer, reply.data_size)
-            .and_then(|slice| {
-                if let Some(code_bytes) = slice.get(0..4) {
-                    let exc = i32::from_le_bytes([
-                        code_bytes[0],
-                        code_bytes[1],
-                        code_bytes[2],
-                        code_bytes[3],
-                    ]);
-                    if exc != 0 {
-                        return Err(BinderError::RemoteException(exc));
-                    }
-                }
-                decode(slice).map_err(BinderError::Protocol)
-            });
+            .and_then(|slice| crate::decode_aidl_reply(slice, service, method, decode));
         self.defer_or_free_buffer(reply.data_buffer);
         res
     }
@@ -919,7 +908,14 @@ impl RawBinderClient {
         stream: i32,
     ) -> Result<i32, BinderError> {
         let parcel = build_audio_stream_query_parcel(stream).map_err(BinderError::Protocol)?;
-        self.transact_decode(audio, AUDIO_GET_STREAM_VOLUME_TX, &parcel, decode_i32_reply)
+        self.transact_decode(
+            audio,
+            "audio",
+            "getStreamVolume",
+            AUDIO_GET_STREAM_VOLUME_TX,
+            &parcel,
+            decode_i32_reply,
+        )
     }
 
     pub fn audio_get_stream_min_volume(
@@ -930,6 +926,8 @@ impl RawBinderClient {
         let parcel = build_audio_stream_query_parcel(stream).map_err(BinderError::Protocol)?;
         self.transact_decode(
             audio,
+            "audio",
+            "getStreamMinVolume",
             AUDIO_GET_STREAM_MIN_VOLUME_TX,
             &parcel,
             decode_i32_reply,
@@ -944,6 +942,8 @@ impl RawBinderClient {
         let parcel = build_audio_stream_query_parcel(stream).map_err(BinderError::Protocol)?;
         self.transact_decode(
             audio,
+            "audio",
+            "getStreamMaxVolume",
             AUDIO_GET_STREAM_MAX_VOLUME_TX,
             &parcel,
             decode_i32_reply,
@@ -956,13 +956,22 @@ impl RawBinderClient {
         stream: i32,
     ) -> Result<bool, BinderError> {
         let parcel = build_audio_stream_query_parcel(stream).map_err(BinderError::Protocol)?;
-        self.transact_decode(audio, AUDIO_IS_STREAM_MUTE_TX, &parcel, decode_bool_reply)
+        self.transact_decode(
+            audio,
+            "audio",
+            "isStreamMute",
+            AUDIO_IS_STREAM_MUTE_TX,
+            &parcel,
+            decode_bool_reply,
+        )
     }
 
     pub fn audio_get_ringer_mode(&self, audio: ServiceHandle) -> Result<i32, BinderError> {
         let parcel = build_audio_empty_parcel().map_err(BinderError::Protocol)?;
         self.transact_decode(
             audio,
+            "audio",
+            "getRingerModeExternal",
             AUDIO_GET_RINGER_MODE_EXTERNAL_TX,
             &parcel,
             decode_i32_reply,
@@ -994,6 +1003,8 @@ impl RawBinderClient {
             build_display_get_ids_parcel(include_disabled).map_err(BinderError::Protocol)?;
         self.transact_decode(
             display,
+            "display",
+            "getDisplayIds",
             DISPLAY_GET_DISPLAY_IDS_TX,
             &parcel,
             decode_i32_array_reply,
@@ -1007,6 +1018,8 @@ impl RawBinderClient {
         let parcel = build_display_get_stable_size_parcel().map_err(BinderError::Protocol)?;
         self.transact_decode(
             display,
+            "display",
+            "getStableDisplaySize",
             DISPLAY_GET_STABLE_DISPLAY_SIZE_TX,
             &parcel,
             decode_point_reply,
@@ -1021,6 +1034,8 @@ impl RawBinderClient {
         let parcel = build_display_id_parcel(display_id).map_err(BinderError::Protocol)?;
         self.transact_decode(
             display,
+            "display",
+            "getBrightness",
             DISPLAY_GET_BRIGHTNESS_TX,
             &parcel,
             decode_f32_reply,
@@ -1045,6 +1060,8 @@ impl RawBinderClient {
         let parcel = build_vibrator_empty_parcel().map_err(BinderError::Protocol)?;
         self.transact_decode(
             vibrator,
+            "vibrator_manager",
+            "getVibratorIds",
             VIBRATOR_GET_IDS_TX,
             &parcel,
             decode_i32_array_reply,
@@ -1055,6 +1072,8 @@ impl RawBinderClient {
         let parcel = build_vibrator_empty_parcel().map_err(BinderError::Protocol)?;
         self.transact_decode(
             vibrator,
+            "vibrator_manager",
+            "getCapabilities",
             VIBRATOR_GET_CAPABILITIES_TX,
             &parcel,
             decode_i32_reply,
@@ -1070,6 +1089,8 @@ impl RawBinderClient {
             build_vibrator_is_vibrating_parcel(vibrator_id).map_err(BinderError::Protocol)?;
         self.transact_decode(
             vibrator,
+            "vibrator_manager",
+            "isVibrating",
             VIBRATOR_IS_VIBRATING_TX,
             &parcel,
             decode_bool_reply,

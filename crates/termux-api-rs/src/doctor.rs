@@ -14,6 +14,10 @@ use termux_binder::{
 const DOCTOR_WAKE_TAG: &str = "termux-api-rs:doctor";
 const DEFAULT_PORTRAIT_WIDTH: usize = 44;
 const MIN_WRAP_WIDTH: usize = 24;
+const MAX_SCAN_DISPLAY_COUNT: u32 = 64;
+const MAX_SAFE_TX_CODE: u32 = 512;
+/// Known Samsung One UI 9 reply sentinel observed in `IDisplayManager` parcel drift.
+pub const ONEUI9_SENTINEL_WORD: u32 = 0x7362_2a85;
 
 #[derive(Debug, Clone, Copy)]
 struct ServiceSpec {
@@ -47,12 +51,19 @@ pub struct DumpParcelArgs {
     pub words: Vec<i32>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScanDisplayRange {
+    pub start: u32,
+    pub end: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DoctorMode {
     Full,
     Status,
     Json,
     DumpParcel(DumpParcelArgs),
+    ScanDisplay(ScanDisplayRange),
     Help,
 }
 
@@ -152,12 +163,43 @@ fn parse_tx_code(raw: &str) -> Result<u32, String> {
         raw.parse::<u32>()
     }
     .map_err(|_| format!("doctor: invalid --code value {raw:?}"))?;
-    if !(1..=512).contains(&parsed) {
+    if !(1..=MAX_SAFE_TX_CODE).contains(&parsed) {
         return Err(format!(
-            "doctor: --code {parsed} out of safe AIDL probe range (1..=512)"
+            "doctor: --code {parsed} out of safe AIDL probe range (1..={MAX_SAFE_TX_CODE})"
         ));
     }
     Ok(parsed)
+}
+
+/// Parses a bounded `<start>..<end>` (or `<start>..=<end>`) inclusive transaction-code range
+/// for read-only `IDisplayManager` scanning (max 64 codes, within `1..=512`).
+pub fn parse_scan_display_range(raw: &str) -> Result<ScanDisplayRange, String> {
+    let (lhs, rhs) = raw
+        .split_once("..=")
+        .or_else(|| raw.split_once(".."))
+        .ok_or_else(|| {
+            format!("doctor: --scan-display expects <start>..<end> (e.g. 1..10), got {raw:?}")
+        })?;
+    let start = lhs
+        .trim()
+        .parse::<u32>()
+        .map_err(|_| format!("doctor: invalid --scan-display start {lhs:?}"))?;
+    let end = rhs
+        .trim()
+        .parse::<u32>()
+        .map_err(|_| format!("doctor: invalid --scan-display end {rhs:?}"))?;
+    if start == 0 || end > MAX_SAFE_TX_CODE || start > end {
+        return Err(format!(
+            "doctor: --scan-display range {start}..{end} invalid (must satisfy 1 <= start <= end <= {MAX_SAFE_TX_CODE})"
+        ));
+    }
+    let count = end - start + 1;
+    if count > MAX_SCAN_DISPLAY_COUNT {
+        return Err(format!(
+            "doctor: --scan-display range {start}..{end} spans {count} codes (max {MAX_SCAN_DISPLAY_COUNT})"
+        ));
+    }
+    Ok(ScanDisplayRange { start, end })
 }
 
 pub fn parse_doctor_args(args: &[String]) -> Result<DoctorOptions, String> {
@@ -166,6 +208,7 @@ pub fn parse_doctor_args(args: &[String]) -> Result<DoctorOptions, String> {
     let mut dump_service: Option<String> = None;
     let mut dump_code: Option<u32> = None;
     let mut dump_words: Vec<i32> = Vec::new();
+    let mut scan_display: Option<ScanDisplayRange> = None;
     let mut i = 0_usize;
     while i < args.len() {
         match args[i].as_str() {
@@ -180,6 +223,17 @@ pub fn parse_doctor_args(args: &[String]) -> Result<DoctorOptions, String> {
                         "doctor: --dump-parcel requires a service name (e.g. display)".to_owned()
                     })?;
                 dump_service = Some(svc.clone());
+                i += 1;
+            }
+            "--scan-display" => {
+                let raw = args
+                    .get(i + 1)
+                    .filter(|s| !s.is_empty() && !s.starts_with('-'))
+                    .ok_or_else(|| {
+                        "doctor: --scan-display requires a range <start>..<end> (e.g. 1..10)"
+                            .to_owned()
+                    })?;
+                scan_display = Some(parse_scan_display_range(raw)?);
                 i += 1;
             }
             "--code" => {
@@ -212,7 +266,20 @@ pub fn parse_doctor_args(args: &[String]) -> Result<DoctorOptions, String> {
         }
         i += 1;
     }
-    if let Some(service) = dump_service {
+    if dump_service.is_some() && scan_display.is_some() {
+        return Err("doctor: --scan-display cannot be combined with --dump-parcel".to_owned());
+    }
+    if let Some(range) = scan_display {
+        if mode != DoctorMode::Full {
+            return Err(
+                "doctor: --scan-display cannot be combined with --status/--json".to_owned(),
+            );
+        }
+        if dump_code.is_some() || !dump_words.is_empty() {
+            return Err("doctor: --code/--arg cannot be combined with --scan-display".to_owned());
+        }
+        mode = DoctorMode::ScanDisplay(range);
+    } else if let Some(service) = dump_service {
         if mode != DoctorMode::Full {
             return Err("doctor: --dump-parcel cannot be combined with --status/--json".to_owned());
         }
@@ -1090,12 +1157,261 @@ fn run_dump_parcel(args: &DumpParcelArgs) -> ExitCode {
     }
 }
 
+/// Classification of a read-only zero-argument `IDisplayManager` transaction reply.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DisplayScanClass {
+    /// Reply matches AIDL `int[]` layout `[0, len, id0, ...]` (`0 <= len <= 32`).
+    IntArrayCandidate(Vec<i32>),
+    /// Reply matches `android.graphics.Point` layout `[0, 1, w, h]` (`240..=8192`).
+    PointCandidate { width: i32, height: i32 },
+    /// Reply matches a finite `float` return `[0, f32_bits]` (e.g. brightness / refresh rate).
+    FloatCandidate(f32),
+    /// Reply contains the Samsung One UI 9 sentinel word `0x73622a85`.
+    OneUi9Sentinel { words: Vec<i32> },
+    /// Binder `SecurityException` (`-1`).
+    SecurityException { preview: Option<String> },
+    /// Non-zero Binder exception code (`-2`, `-3`, etc.).
+    RemoteException { code: i32, preview: Option<String> },
+    /// Clean `NoException` scalar `i32`/`bool` reply (`[0, val]`).
+    ScalarI32(i32),
+    /// Clean `NoException` empty/void reply (`[0]`).
+    VoidOk,
+    /// Empty or truncated reply (`< 4` bytes).
+    Empty(usize),
+    /// Other `NoException` parcel payload.
+    OtherOk {
+        bytes: usize,
+        words: Vec<i32>,
+        preview: Option<String>,
+    },
+}
+
+/// Classifies a raw zero-argument `IDisplayManager` reply parcel for `--scan-display`.
+#[must_use]
+pub fn classify_display_scan_reply(reply: &RawProbeReply) -> DisplayScanClass {
+    let data = &reply.data;
+    if data.len() < 4 {
+        return DisplayScanClass::Empty(data.len());
+    }
+    let words: Vec<i32> = data
+        .chunks_exact(4)
+        .take(16)
+        .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+
+    if words
+        .iter()
+        .take(4)
+        .any(|w| u32::from_ne_bytes(w.to_ne_bytes()) == ONEUI9_SENTINEL_WORD)
+    {
+        return DisplayScanClass::OneUi9Sentinel { words };
+    }
+
+    let exc = words[0];
+    if exc == -1 {
+        return DisplayScanClass::SecurityException {
+            preview: extract_utf16_preview(data),
+        };
+    }
+    if exc != 0 {
+        return DisplayScanClass::RemoteException {
+            code: exc,
+            preview: extract_utf16_preview(data),
+        };
+    }
+
+    if data.len() == 4 {
+        return DisplayScanClass::VoidOk;
+    }
+
+    // `android.graphics.Point`: [0, 1, w, h] (16 bytes).
+    if data.len() == 16
+        && words.len() == 4
+        && words[1] == 1
+        && (240..=8192).contains(&words[2])
+        && (240..=8192).contains(&words[3])
+    {
+        return DisplayScanClass::PointCandidate {
+            width: words[2],
+            height: words[3],
+        };
+    }
+
+    // AIDL `int[]`: [0, len, el_0, ..., el_{len-1}] with exact byte length (2 + len) * 4.
+    if words.len() >= 2 && (0..=32).contains(&words[1]) {
+        let len = usize::try_from(words[1]).unwrap_or(usize::MAX);
+        let expected_bytes = (2 + len).saturating_mul(4);
+        if data.len() == expected_bytes {
+            let mut elems = Vec::with_capacity(len);
+            let mut plausible = true;
+            for chunk in data[8..].chunks_exact(4) {
+                let val = i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                if !(0..=65_535).contains(&val) {
+                    plausible = false;
+                    break;
+                }
+                elems.push(val);
+            }
+            // Disambiguate `[0, 0]` (len=0 int[] vs scalar 0) — keep len >= 1 as int[] candidate;
+            // `[0, 0]` is classified below as ScalarI32(0) to avoid false positives on bool/int 0!
+            if plausible && len >= 1 {
+                return DisplayScanClass::IntArrayCandidate(elems);
+            }
+        }
+    }
+
+    // 8-byte reply `[0, word1]`: distinguish IEEE-754 float (e.g. brightness/Hz) from small integer.
+    if data.len() == 8 && words.len() == 2 {
+        let raw_bits = u32::from_ne_bytes(words[1].to_ne_bytes());
+        let f = f32::from_bits(raw_bits);
+        // Exponent bits 0x7f80_0000: normal non-zero floats have exponent in 1..=254,
+        // whereas small integers (0..=65535) have exponent == 0 (subnormal).
+        let exp = (raw_bits >> 23) & 0xFF;
+        if (0x38..=0x90).contains(&exp) && f.is_finite() && (-1.0..=1000.0).contains(&f) {
+            return DisplayScanClass::FloatCandidate(f);
+        }
+        return DisplayScanClass::ScalarI32(words[1]);
+    }
+
+    DisplayScanClass::OtherOk {
+        bytes: data.len(),
+        words: words.into_iter().take(6).collect(),
+        preview: extract_utf16_preview(data),
+    }
+}
+
+/// Formats one `--scan-display` entry line.
+#[must_use]
+pub fn format_display_scan_entry(tx_code: u32, class: &DisplayScanClass) -> String {
+    match class {
+        DisplayScanClass::IntArrayCandidate(ids) => {
+            format!("  tx={tx_code:>3}  [int[] candidate] ids={ids:?}")
+        }
+        DisplayScanClass::PointCandidate { width, height } => {
+            format!("  tx={tx_code:>3}  [Point candidate] {width}x{height}")
+        }
+        DisplayScanClass::FloatCandidate(val) => {
+            format!("  tx={tx_code:>3}  [float candidate] {val:.3}")
+        }
+        DisplayScanClass::OneUi9Sentinel { words } => {
+            format!(
+                "  tx={tx_code:>3}  [ONEUI9_SENTINEL 0x{ONEUI9_SENTINEL_WORD:08x}] words={words:?}"
+            )
+        }
+        DisplayScanClass::SecurityException { preview } => match preview {
+            Some(msg) => format!("  tx={tx_code:>3}  [SecurityException] {msg:?}"),
+            None => format!("  tx={tx_code:>3}  [SecurityException]"),
+        },
+        DisplayScanClass::RemoteException { code, preview } => match preview {
+            Some(msg) => format!("  tx={tx_code:>3}  [RemoteException({code})] {msg:?}"),
+            None => format!("  tx={tx_code:>3}  [RemoteException({code})]"),
+        },
+        DisplayScanClass::ScalarI32(val) => {
+            format!("  tx={tx_code:>3}  ok (i32={val})")
+        }
+        DisplayScanClass::VoidOk => format!("  tx={tx_code:>3}  ok (void/4B)"),
+        DisplayScanClass::Empty(n) => format!("  tx={tx_code:>3}  empty ({n}B)"),
+        DisplayScanClass::OtherOk {
+            bytes,
+            words,
+            preview,
+        } => match preview {
+            Some(msg) => {
+                format!("  tx={tx_code:>3}  ok ({bytes}B, words={words:?}, utf16={msg:?})")
+            }
+            None => format!("  tx={tx_code:>3}  ok ({bytes}B, words={words:?})"),
+        },
+    }
+}
+
+/// Formats the full `--scan-display` report lines for a slice of `(tx_code, Result<class, err>)`.
+#[must_use]
+pub fn format_display_scan_report(
+    range: ScanDisplayRange,
+    entries: &[(u32, Result<DisplayScanClass, String>)],
+    elapsed_us: u64,
+) -> Vec<String> {
+    let count = range.end - range.start + 1;
+    let mut lines = Vec::with_capacity(entries.len() + 2);
+    lines.push(format!(
+        "scan-display: {} tx={}..={} ({count} codes, 0 extra args, read-only)",
+        parcel::DISPLAY_IFACE,
+        range.start,
+        range.end
+    ));
+
+    let mut int_arrays = Vec::new();
+    let mut points = Vec::new();
+    let mut floats = Vec::new();
+    let mut sentinels = Vec::new();
+
+    for (code, outcome) in entries {
+        match outcome {
+            Ok(class) => {
+                lines.push(format_display_scan_entry(*code, class));
+                match class {
+                    DisplayScanClass::IntArrayCandidate(ids) => {
+                        int_arrays.push(format!("tx={code}:{ids:?}"));
+                    }
+                    DisplayScanClass::PointCandidate { width, height } => {
+                        points.push(format!("tx={code}:{width}x{height}"));
+                    }
+                    DisplayScanClass::FloatCandidate(v) => {
+                        floats.push(format!("tx={code}:{v:.3}"));
+                    }
+                    DisplayScanClass::OneUi9Sentinel { .. } => {
+                        sentinels.push(format!("tx={code}"));
+                    }
+                    _ => {}
+                }
+            }
+            Err(err) => lines.push(format!("  tx={code:>3}  [error] {err}")),
+        }
+    }
+
+    let ms_whole = elapsed_us / 1000;
+    let ms_frac = (elapsed_us % 1000) / 10;
+    lines.push(format!(
+        "summary: int[]=[{}] point=[{}] float=[{}] sentinel=[{}] ({ms_whole}.{ms_frac:02} ms)",
+        int_arrays.join(", "),
+        points.join(", "),
+        floats.join(", "),
+        sentinels.join(", ")
+    ));
+    lines
+}
+
+fn run_scan_display(range: ScanDisplayRange) -> ExitCode {
+    let t0 = Instant::now();
+    let client = match BinderClient::open() {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!("doctor --scan-display failed to open /dev/binder: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let count = usize::try_from(range.end - range.start + 1).unwrap_or(0);
+    let mut entries = Vec::with_capacity(count);
+    for code in range.start..=range.end {
+        let outcome = client
+            .raw_probe_reply("display", parcel::DISPLAY_IFACE, code, &[])
+            .map(|reply| classify_display_scan_reply(&reply))
+            .map_err(|err| err.to_string());
+        entries.push((code, outcome));
+    }
+    let lines = format_display_scan_report(range, &entries, elapsed_us(t0));
+    for line in lines {
+        println!("{line}");
+    }
+    ExitCode::SUCCESS
+}
+
 pub fn run_doctor(args: &[String]) -> ExitCode {
     let opts = match parse_doctor_args(args) {
         Ok(o) => o,
         Err(err) => {
             eprintln!(
-                "{err}\nUsage: termux-api-rs doctor [--status | --json | --dump-parcel <svc> [--code <N>] [--arg <i32>]] [--no-color]"
+                "{err}\nUsage: termux-api-rs doctor [--status | --json | --dump-parcel <svc> [--code <N>] [--arg <i32>] | --scan-display <start>..<end>] [--no-color]"
             );
             return ExitCode::from(2);
         }
@@ -1103,13 +1419,17 @@ pub fn run_doctor(args: &[String]) -> ExitCode {
 
     if opts.mode == DoctorMode::Help {
         println!(
-            "Usage: termux-api-rs doctor [--status | --json | --dump-parcel <svc> [--code <N>] [--arg <i32>]] [--no-color]\nVerify Android /dev/binder AIDL compatibility and detect OS update drift."
+            "Usage: termux-api-rs doctor [--status | --json | --dump-parcel <svc> [--code <N>] [--arg <i32>] | --scan-display <start>..<end>] [--no-color]\nVerify Android /dev/binder AIDL compatibility and detect OS update drift."
         );
         return ExitCode::SUCCESS;
     }
 
     if let DoctorMode::DumpParcel(dump_args) = &opts.mode {
         return run_dump_parcel(dump_args);
+    }
+
+    if let DoctorMode::ScanDisplay(range) = opts.mode {
+        return run_scan_display(range);
     }
 
     let caps = detect_term_caps(opts.no_color);
@@ -1123,7 +1443,7 @@ pub fn run_doctor(args: &[String]) -> ExitCode {
     let total_us = elapsed_us(total_start);
 
     match opts.mode {
-        DoctorMode::Help | DoctorMode::DumpParcel(_) => unreachable!(),
+        DoctorMode::Help | DoctorMode::DumpParcel(_) | DoctorMode::ScanDisplay(_) => unreachable!(),
         DoctorMode::Status => print_status(&summary, &stamp, caps),
         DoctorMode::Json => print_json(total_us, fingerprint.as_deref(), &stamp, &probes),
         DoctorMode::Full => print_full(total_us, fingerprint.as_deref(), &stamp, &probes, caps),
@@ -1139,12 +1459,14 @@ pub fn run_doctor(args: &[String]) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::{
-        DoctorMode, DoctorOptions, DumpParcelArgs, ProbeResult, ProbeState, StampStatus, TermCaps,
-        classify_clipboard_probe_error, classify_display_probe_result, detect_term_caps_from,
-        evaluate_build_stamp, format_audio_probe_detail, format_display_probe_detail,
-        format_full_lines, format_json, format_parcel_dump, format_status_lines,
-        format_vibrator_probe_detail, json_escape, parse_doctor_args, resolve_dump_target,
-        summarize_probes, wrap_hanging,
+        DisplayScanClass, DoctorMode, DoctorOptions, DumpParcelArgs, ONEUI9_SENTINEL_WORD,
+        ProbeResult, ProbeState, ScanDisplayRange, StampStatus, TermCaps,
+        classify_clipboard_probe_error, classify_display_probe_result, classify_display_scan_reply,
+        detect_term_caps_from, evaluate_build_stamp, format_audio_probe_detail,
+        format_display_probe_detail, format_display_scan_report, format_full_lines, format_json,
+        format_parcel_dump, format_status_lines, format_vibrator_probe_detail, json_escape,
+        parse_doctor_args, parse_scan_display_range, resolve_dump_target, summarize_probes,
+        wrap_hanging,
     };
     use termux_binder::{
         AudioProbe, BinderError, DisplayProbe, RawProbeReply, VibratorProbe, parcel,
@@ -1597,5 +1919,106 @@ mod tests {
     #[test]
     fn json_escape_handles_quotes_slashes_and_newlines() {
         assert_eq!(json_escape("a\"b\\c\nd"), "a\\\"b\\\\c\\nd");
+    }
+
+    fn make_raw_reply(tx_code: u32, words: &[i32]) -> RawProbeReply {
+        let mut data = Vec::with_capacity(words.len() * 4);
+        for &w in words {
+            data.extend_from_slice(&w.to_le_bytes());
+        }
+        RawProbeReply {
+            service: "display".to_owned(),
+            interface: parcel::DISPLAY_IFACE.to_owned(),
+            tx_code,
+            exception_code: words.first().copied(),
+            data,
+            handle_count: 0,
+        }
+    }
+
+    #[test]
+    fn scan_display_range_parser_enforces_bounds() {
+        assert_eq!(
+            parse_scan_display_range("1..10"),
+            Ok(ScanDisplayRange { start: 1, end: 10 })
+        );
+        assert_eq!(
+            parse_scan_display_range("1..=64"),
+            Ok(ScanDisplayRange { start: 1, end: 64 })
+        );
+        // Reject > 64 codes, zero start, reversed range, or > 512.
+        assert!(parse_scan_display_range("1..65").is_err());
+        assert!(parse_scan_display_range("0..5").is_err());
+        assert!(parse_scan_display_range("10..5").is_err());
+        assert!(parse_scan_display_range("500..520").is_err());
+        assert!(parse_scan_display_range("not-a-range").is_err());
+
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<String>>();
+        assert_eq!(
+            parse_doctor_args(&s(&["--scan-display", "1..10"])),
+            Ok(DoctorOptions {
+                mode: DoctorMode::ScanDisplay(ScanDisplayRange { start: 1, end: 10 }),
+                no_color: false,
+            })
+        );
+        assert!(parse_doctor_args(&s(&["--scan-display", "1..10", "--json"])).is_err());
+        assert!(parse_doctor_args(&s(&["--scan-display", "1..10", "--code", "2"])).is_err());
+    }
+
+    #[test]
+    fn classify_display_scan_reply_identifies_all_signatures() {
+        assert_eq!(
+            classify_display_scan_reply(&make_raw_reply(2, &[0, 1, 0])),
+            DisplayScanClass::IntArrayCandidate(vec![0])
+        );
+        assert_eq!(
+            classify_display_scan_reply(&make_raw_reply(2, &[0, 2, 0, 2])),
+            DisplayScanClass::IntArrayCandidate(vec![0, 2])
+        );
+        assert_eq!(
+            classify_display_scan_reply(&make_raw_reply(25, &[0, 1, 1080, 2400])),
+            DisplayScanClass::PointCandidate {
+                width: 1080,
+                height: 2400
+            }
+        );
+        let bright_bits = i32::from_ne_bytes(0.5_f32.to_bits().to_ne_bytes());
+        assert_eq!(
+            classify_display_scan_reply(&make_raw_reply(40, &[0, bright_bits])),
+            DisplayScanClass::FloatCandidate(0.5)
+        );
+        let sentinel = i32::from_ne_bytes(ONEUI9_SENTINEL_WORD.to_ne_bytes());
+        assert!(matches!(
+            classify_display_scan_reply(&make_raw_reply(2, &[0, sentinel])),
+            DisplayScanClass::OneUi9Sentinel { .. }
+        ));
+        assert!(matches!(
+            classify_display_scan_reply(&make_raw_reply(3, &[-1, 0])),
+            DisplayScanClass::SecurityException { .. }
+        ));
+        assert!(matches!(
+            classify_display_scan_reply(&make_raw_reply(4, &[-3, 0])),
+            DisplayScanClass::RemoteException { code: -3, .. }
+        ));
+        assert_eq!(
+            classify_display_scan_reply(&make_raw_reply(5, &[0, 0])),
+            DisplayScanClass::ScalarI32(0)
+        );
+        assert_eq!(
+            classify_display_scan_reply(&make_raw_reply(6, &[0])),
+            DisplayScanClass::VoidOk
+        );
+
+        let report = format_display_scan_report(
+            ScanDisplayRange { start: 1, end: 2 },
+            &[
+                (1, Ok(DisplayScanClass::VoidOk)),
+                (2, Ok(DisplayScanClass::IntArrayCandidate(vec![0]))),
+            ],
+            1230,
+        );
+        assert!(report[0].contains("tx=1..=2 (2 codes, 0 extra args, read-only)"));
+        assert!(report[2].contains("[int[] candidate] ids=[0]"));
+        assert!(report[3].contains("int[]=[tx=2:[0]]"));
     }
 }

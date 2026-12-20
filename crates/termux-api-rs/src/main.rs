@@ -5,7 +5,9 @@ use std::io::{self, Read, Write};
 use std::path::Path;
 use std::process::{Command, ExitCode, Stdio};
 
-use termux_ipc::{DEFAULT_TIMEOUT, clipboard_get, clipboard_set, start_service, start_view};
+use termux_ipc::{
+    DEFAULT_TIMEOUT, IpcError, clipboard_get, clipboard_set, start_service, start_view,
+};
 
 const TERMUX_USR_BIN: &str = "/data/data/com.termux/files/usr/bin";
 
@@ -175,6 +177,7 @@ fn run_open_url(args: &[String]) -> Result<(), String> {
     let component = args.get(1).map(String::as_str);
     match start_view(url, component, DEFAULT_TIMEOUT) {
         Ok(()) => Ok(()),
+        Err(err @ IpcError::InvalidInput(_)) => Err(format!("termux-open-url: {err}")),
         Err(_) => fallback_stock("termux-open-url", args, None),
     }
 }
@@ -244,7 +247,7 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::{GetoptsResult, parse_getopts_h, resolve_applet};
+    use super::{GetoptsResult, parse_getopts_h, resolve_applet, run_open_url};
 
     #[test]
     fn resolves_multicall_symlink_and_subcommand_forms() {
@@ -277,5 +280,32 @@ mod tests {
         );
         assert!(parse_getopts_h("termux-clipboard-get", &s(&["-x"])).is_err());
         assert!(parse_getopts_h("termux-clipboard-get", &s(&["--help"])).is_err());
+    }
+
+    #[test]
+    fn open_url_rejects_invalid_component_without_stock_fallback() {
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<String>>();
+
+        for invalid in [
+            "--grant-read-uri-permission",
+            "-n",
+            "com.example bad",
+            "com.example\nfoo",
+            "com.example\0",
+        ] {
+            let err = run_open_url(&s(&["https://example.invalid", invalid]))
+                .expect_err("invalid component must fail");
+            assert!(
+                err.contains("invalid input"),
+                "expected validation error without fallback for {invalid:?}, got: {err}"
+            );
+            assert!(
+                !err.contains("fallback"),
+                "must not fall back to stock termux-open-url for {invalid:?}, got: {err}"
+            );
+        }
+
+        let usage_err = run_open_url(&[]).expect_err("0 args must return usage error");
+        assert!(usage_err.contains("usage: termux-open-url"));
     }
 }

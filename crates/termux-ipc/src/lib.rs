@@ -24,6 +24,7 @@ pub enum IpcError {
     PayloadTooLarge { size: usize, limit: usize },
     Unavailable(String),
     CommandFailed(String),
+    InvalidInput(String),
 }
 
 impl fmt::Display for IpcError {
@@ -36,6 +37,7 @@ impl fmt::Display for IpcError {
             }
             Self::Unavailable(msg) => write!(f, "transport unavailable: {msg}"),
             Self::CommandFailed(msg) => write!(f, "command failed: {msg}"),
+            Self::InvalidInput(msg) => write!(f, "invalid input: {msg}"),
         }
     }
 }
@@ -204,9 +206,71 @@ pub fn build_service_args_with_subcommand(
     ]
 }
 
+/// Validates an optional Android package name or `package/class` component name
+/// for `android.intent.action.VIEW` intents.
+///
+/// Rejects empty strings, leading `-` option flags, whitespace, NUL, control
+/// characters, and any characters outside `[A-Za-z0-9._$/]`, with at most one `/`.
+///
+/// # Errors
+/// Returns [`IpcError::InvalidInput`] if `component` is not a valid Android package
+/// or `package/class` identifier.
+pub fn validate_view_component(component: &str) -> Result<&str, IpcError> {
+    if component.is_empty() {
+        return Err(IpcError::InvalidInput(
+            "component must not be empty".to_owned(),
+        ));
+    }
+    if component.starts_with('-') {
+        return Err(IpcError::InvalidInput(
+            "component must not start with '-'".to_owned(),
+        ));
+    }
+    if !component
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'$' | b'/'))
+    {
+        return Err(IpcError::InvalidInput(
+            "component contains invalid characters".to_owned(),
+        ));
+    }
+    if let Some((pkg, cls)) = component.split_once('/') {
+        if pkg.is_empty()
+            || cls.is_empty()
+            || cls.contains('/')
+            || pkg.starts_with('.')
+            || pkg.ends_with('.')
+            || pkg.contains("..")
+            || cls.ends_with('.')
+            || cls.contains("..")
+        {
+            return Err(IpcError::InvalidInput(
+                "component must be a valid Android package/class name".to_owned(),
+            ));
+        }
+    } else if component.starts_with('.') || component.ends_with('.') || component.contains("..") {
+        return Err(IpcError::InvalidInput(
+            "component must be a valid Android package name".to_owned(),
+        ));
+    }
+    Ok(component)
+}
+
+fn view_component_flag(component: &str) -> &'static str {
+    if component.contains('/') { "-n" } else { "-p" }
+}
+
 /// Builds `/system/bin/cmd` argv for `android.intent.action.VIEW` URL opening.
-#[must_use]
-pub fn build_view_args(url: &str, component: Option<&str>, user_id: &str) -> Vec<String> {
+///
+/// # Errors
+/// Returns [`IpcError::InvalidInput`] if `component` is not a valid Android package
+/// or `package/class` identifier.
+pub fn build_view_args(
+    url: &str,
+    component: Option<&str>,
+    user_id: &str,
+) -> Result<Vec<String>, IpcError> {
+    let validated_component = component.map(validate_view_component).transpose()?;
     let mut args = vec![
         "activity".to_owned(),
         "start".to_owned(),
@@ -217,10 +281,11 @@ pub fn build_view_args(url: &str, component: Option<&str>, user_id: &str) -> Vec
         "-d".to_owned(),
         url.to_owned(),
     ];
-    if let Some(comp) = component {
+    if let Some(comp) = validated_component {
+        args.push(view_component_flag(comp).to_owned());
         args.push(comp.to_owned());
     }
-    args
+    Ok(args)
 }
 
 #[cfg(any(
@@ -231,6 +296,7 @@ mod android {
     use super::{
         ANDROID_CMD_BIN, ApiRequest, IpcError, build_broadcast_args, build_service_args,
         build_service_args_with_subcommand, build_view_args, resolve_user_id,
+        validate_view_component, view_component_flag,
     };
     use std::env;
     use std::fmt::Write as _;
@@ -1175,6 +1241,7 @@ mod android {
         component: Option<&str>,
         timeout: Duration,
     ) -> Result<(), IpcError> {
+        let validated_component = component.map(validate_view_component).transpose()?;
         let uid = resolve_user_id();
         if binder_enabled() {
             let mut shell_args = [
@@ -1186,9 +1253,11 @@ mod android {
                 "-d",
                 url,
                 "",
+                "",
             ];
-            let slice = if let Some(comp) = component {
-                shell_args[7] = comp;
+            let slice = if let Some(comp) = validated_component {
+                shell_args[7] = view_component_flag(comp);
+                shell_args[8] = comp;
                 &shell_args[..]
             } else {
                 &shell_args[..7]
@@ -1197,7 +1266,7 @@ mod android {
                 return res;
             }
         }
-        let args = build_view_args(url, component, &uid);
+        let args = build_view_args(url, validated_component, &uid)?;
         run_cmd_only(&args, timeout)
     }
 }
@@ -1303,21 +1372,23 @@ pub fn start_service(action: &str, timeout: Duration) -> Result<(), IpcError> {
 /// Opens a URL via `android.intent.action.VIEW` over `/dev/binder` (falling back to `/system/bin/cmd`).
 ///
 /// # Errors
-/// Returns an [`IpcError`] on non-Android platforms, transport failure, or non-zero exit status.
+/// Returns [`IpcError::InvalidInput`] if `component` is invalid, or another [`IpcError`]
+/// on non-Android platforms, transport failure, or non-zero exit status.
 pub fn start_view(url: &str, component: Option<&str>, timeout: Duration) -> Result<(), IpcError> {
+    let validated_component = component.map(validate_view_component).transpose()?;
     #[cfg(any(
         target_os = "android",
         all(target_os = "linux", target_arch = "aarch64")
     ))]
     {
-        android::start_view(url, component, timeout)
+        android::start_view(url, validated_component, timeout)
     }
     #[cfg(not(any(
         target_os = "android",
         all(target_os = "linux", target_arch = "aarch64")
     )))]
     {
-        let _ = (url, component, timeout);
+        let _ = (url, validated_component, timeout);
         Err(IpcError::Unavailable(
             "native Android VIEW intent requires target_os = \"android\"".to_owned(),
         ))
@@ -1327,8 +1398,9 @@ pub fn start_view(url: &str, component: Option<&str>, timeout: Duration) -> Resu
 #[cfg(test)]
 mod tests {
     use super::{
-        ApiRequest, build_broadcast_args, build_service_args, build_service_args_with_subcommand,
-        build_view_args, sanitize_user_id,
+        ApiRequest, DEFAULT_TIMEOUT, IpcError, build_broadcast_args, build_service_args,
+        build_service_args_with_subcommand, build_view_args, sanitize_user_id, start_view,
+        validate_view_component,
     };
 
     #[test]
@@ -1402,7 +1474,8 @@ mod tests {
         );
         assert_eq!(wake_fg[1], "start-foreground-service");
 
-        let view = build_view_args("https://example.invalid", None, "0");
+        let view = build_view_args("https://example.invalid", None, "0")
+            .expect("none component should succeed");
         assert_eq!(
             view,
             vec![
@@ -1416,5 +1489,103 @@ mod tests {
                 "https://example.invalid",
             ]
         );
+    }
+
+    #[test]
+    fn view_component_validation_accepts_valid_packages_and_components() {
+        for valid in [
+            "com.android.chrome",
+            "com.android.chrome/com.google.android.apps.chrome.Main",
+            "com.example/.MainActivity",
+            "com.example/.MainActivity$Inner",
+            "com.example_app/com.example_app.Main$1",
+        ] {
+            assert_eq!(validate_view_component(valid).ok(), Some(valid));
+        }
+
+        let pkg_args = build_view_args("https://example.invalid", Some("com.android.chrome"), "0")
+            .expect("valid package should succeed");
+        assert_eq!(
+            pkg_args,
+            vec![
+                "activity",
+                "start",
+                "--user",
+                "0",
+                "-a",
+                "android.intent.action.VIEW",
+                "-d",
+                "https://example.invalid",
+                "-p",
+                "com.android.chrome",
+            ]
+        );
+
+        let comp_args = build_view_args(
+            "https://example.invalid",
+            Some("com.example/.MainActivity"),
+            "0",
+        )
+        .expect("valid component should succeed");
+        assert_eq!(
+            comp_args,
+            vec![
+                "activity",
+                "start",
+                "--user",
+                "0",
+                "-a",
+                "android.intent.action.VIEW",
+                "-d",
+                "https://example.invalid",
+                "-n",
+                "com.example/.MainActivity",
+            ]
+        );
+    }
+
+    #[test]
+    fn view_component_validation_rejects_option_injection_and_malformed_values() {
+        for invalid in [
+            "",
+            "--grant-read-uri-permission",
+            "-n",
+            "-p",
+            "com.example --grant-read-uri-permission",
+            "com.example\n--grant",
+            "com.example\tfoo",
+            "com.example\0",
+            "/MainActivity",
+            "com.example/",
+            "com.example/a/b",
+            ".",
+            "..",
+            ".com.example",
+            "com.example.",
+            "com.example/.",
+            "com.example/..Main",
+        ] {
+            assert!(
+                matches!(
+                    validate_view_component(invalid),
+                    Err(IpcError::InvalidInput(_))
+                ),
+                "expected InvalidInput for {invalid:?}"
+            );
+            assert!(
+                matches!(
+                    build_view_args("https://example.invalid", Some(invalid), "0"),
+                    Err(IpcError::InvalidInput(_))
+                ),
+                "expected build_view_args InvalidInput for {invalid:?}"
+            );
+            assert!(
+                matches!(
+                    start_view("https://example.invalid", Some(invalid), DEFAULT_TIMEOUT),
+                    Err(IpcError::InvalidInput(_))
+                ),
+                "expected start_view InvalidInput for {invalid:?}"
+            );
+        }
     }
 }

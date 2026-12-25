@@ -4,7 +4,9 @@
 
 use std::arch::asm;
 use std::io;
-use std::os::fd::{AsRawFd, BorrowedFd};
+use std::mem::{size_of, size_of_val};
+use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -28,10 +30,11 @@ use crate::parcel::{
     classify_shell_output, decode_bool_reply, decode_clip_data_text, decode_f32_reply,
     decode_i32_array_reply, decode_i32_reply, decode_point_reply, decode_string16, extract_handles,
 };
-use crate::{BinderError, ParcelReply, PollEvents, ServiceHandle};
+use crate::{BinderError, ParcelReply, PeerCred, PollEvents, ServiceHandle};
 
 #[cfg(target_arch = "aarch64")]
 mod nr {
+    pub const SYS_FCNTL: usize = 25;
     pub const SYS_IOCTL: usize = 29;
     pub const SYS_OPENAT: usize = 56;
     pub const SYS_CLOSE: usize = 57;
@@ -40,6 +43,9 @@ mod nr {
     pub const SYS_PPOLL: usize = 73;
     pub const SYS_GETPID: usize = 172;
     pub const SYS_GETUID: usize = 174;
+    pub const SYS_GETSOCKOPT: usize = 209;
+    pub const SYS_SENDMSG: usize = 211;
+    pub const SYS_RECVMSG: usize = 212;
     pub const SYS_MUNMAP: usize = 215;
     pub const SYS_MMAP: usize = 222;
     pub const SYS_GETRANDOM: usize = 278;
@@ -53,6 +59,10 @@ mod nr {
     pub const SYS_MUNMAP: usize = 11;
     pub const SYS_IOCTL: usize = 16;
     pub const SYS_GETPID: usize = 39;
+    pub const SYS_SENDMSG: usize = 46;
+    pub const SYS_RECVMSG: usize = 47;
+    pub const SYS_GETSOCKOPT: usize = 55;
+    pub const SYS_FCNTL: usize = 72;
     pub const SYS_GETUID: usize = 102;
     pub const SYS_OPENAT: usize = 257;
     pub const SYS_PPOLL: usize = 271;
@@ -61,9 +71,18 @@ mod nr {
 }
 
 use nr::{
-    SYS_CLOSE, SYS_GETPID, SYS_GETRANDOM, SYS_GETUID, SYS_IOCTL, SYS_MMAP, SYS_MUNMAP, SYS_OPENAT,
-    SYS_PIPE2, SYS_PPOLL, SYS_READ,
+    SYS_CLOSE, SYS_FCNTL, SYS_GETPID, SYS_GETRANDOM, SYS_GETSOCKOPT, SYS_GETUID, SYS_IOCTL,
+    SYS_MMAP, SYS_MUNMAP, SYS_OPENAT, SYS_PIPE2, SYS_PPOLL, SYS_READ, SYS_RECVMSG, SYS_SENDMSG,
 };
+
+const SOL_SOCKET: usize = 1;
+const SO_PEERCRED: usize = 17;
+const SCM_RIGHTS: i32 = 1;
+const MSG_NOSIGNAL: usize = 0x4000;
+const MSG_CMSG_CLOEXEC: usize = 0x4000_0000;
+const F_GETFD: usize = 1;
+const F_SETFD: usize = 2;
+const FD_CLOEXEC: usize = 1;
 
 const AT_FDCWD: usize = usize::MAX - 99;
 const O_RDWR: usize = 2;
@@ -147,6 +166,48 @@ struct KernelPollFd {
 struct KernelTimespec {
     tv_sec: i64,
     tv_nsec: i64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct KernelUcred {
+    pid: i32,
+    uid: u32,
+    gid: u32,
+}
+
+#[repr(C)]
+struct KernelIoVec {
+    iov_base: *mut u8,
+    iov_len: usize,
+}
+
+#[repr(C)]
+struct KernelMsgHdr {
+    msg_name: *mut u8,
+    msg_namelen: u32,
+    _pad0: u32,
+    msg_iov: *mut KernelIoVec,
+    msg_iovlen: usize,
+    msg_control: *mut u8,
+    msg_controllen: usize,
+    msg_flags: i32,
+    _pad1: i32,
+}
+
+#[repr(C)]
+struct KernelCmsgHdr {
+    len: usize,
+    level: i32,
+    ty: i32,
+}
+
+#[repr(C, align(8))]
+struct CmsgBuf<const N: usize>([u8; N]);
+
+const fn cmsg_align(len: usize) -> usize {
+    const ALIGN: usize = size_of::<usize>();
+    (len + ALIGN - 1) & !(ALIGN - 1)
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -402,6 +463,237 @@ pub fn poll_fds_native(
         }
         return Ok((PollEvents(pfds[0].revents), PollEvents(pfds[1].revents)));
     }
+}
+
+pub fn current_uid_native() -> u32 {
+    u32::try_from(sys_getuid()).unwrap_or(u32::MAX)
+}
+
+pub fn peer_cred_native(fd: BorrowedFd<'_>) -> io::Result<PeerCred> {
+    let fd_arg = fd_to_arg(fd.as_raw_fd()).map_err(io::Error::from_raw_os_error)?;
+    let mut cred = KernelUcred {
+        pid: -1,
+        uid: u32::MAX,
+        gid: u32::MAX,
+    };
+    let mut optlen = u32::try_from(size_of::<KernelUcred>()).unwrap_or(12);
+    // SAFETY: `cred` and `optlen` are valid stack-allocated writable objects for `SO_PEERCRED`.
+    let ret = unsafe {
+        syscall6(
+            SYS_GETSOCKOPT,
+            fd_arg,
+            SOL_SOCKET,
+            SO_PEERCRED,
+            (&raw mut cred).addr(),
+            (&raw mut optlen).addr(),
+            0,
+        )
+    };
+    if ret < 0 {
+        return Err(io::Error::from_raw_os_error(errno_from_ret(ret)));
+    }
+    if usize::try_from(optlen).unwrap_or(0) != size_of::<KernelUcred>()
+        || cred.uid == u32::MAX
+        || cred.gid == u32::MAX
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "SO_PEERCRED returned incomplete or uninitialized credentials",
+        ));
+    }
+    Ok(PeerCred {
+        pid: cred.pid,
+        uid: cred.uid,
+        gid: cred.gid,
+    })
+}
+
+pub fn send_with_fd_native(
+    sock: BorrowedFd<'_>,
+    data: &[u8],
+    fd_to_send: BorrowedFd<'_>,
+) -> io::Result<usize> {
+    if data.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "SCM_RIGHTS sendmsg requires at least 1 payload byte",
+        ));
+    }
+    let sock_arg = fd_to_arg(sock.as_raw_fd()).map_err(io::Error::from_raw_os_error)?;
+    let raw_fd = fd_to_send.as_raw_fd();
+    let hdr_len = cmsg_align(size_of::<KernelCmsgHdr>());
+    let cmsg_len = hdr_len + size_of::<i32>();
+    let cmsg_space = cmsg_align(cmsg_len);
+    let mut cmsg_buf = CmsgBuf([0_u8; 64]);
+    if cmsg_space > size_of_val(&cmsg_buf) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "cmsg control buffer too small",
+        ));
+    }
+
+    let cmsg_hdr = KernelCmsgHdr {
+        len: cmsg_len,
+        level: i32::try_from(SOL_SOCKET).unwrap_or(1),
+        ty: SCM_RIGHTS,
+    };
+    // SAFETY: `cmsg_buf` is 8-byte aligned and large enough for `KernelCmsgHdr` + `i32`.
+    unsafe {
+        ptr::write_unaligned(cmsg_buf.0.as_mut_ptr().cast::<KernelCmsgHdr>(), cmsg_hdr);
+        ptr::copy_nonoverlapping(
+            (&raw const raw_fd).cast::<u8>(),
+            cmsg_buf.0.as_mut_ptr().add(hdr_len),
+            size_of::<i32>(),
+        );
+    }
+
+    let mut iov = KernelIoVec {
+        iov_base: data.as_ptr().cast_mut(),
+        iov_len: data.len(),
+    };
+    let msg = KernelMsgHdr {
+        msg_name: ptr::null_mut(),
+        msg_namelen: 0,
+        _pad0: 0,
+        msg_iov: &raw mut iov,
+        msg_iovlen: 1,
+        msg_control: cmsg_buf.0.as_mut_ptr(),
+        msg_controllen: cmsg_space,
+        msg_flags: 0,
+        _pad1: 0,
+    };
+
+    loop {
+        // SAFETY: `msg`, `iov`, `data`, and `cmsg_buf` stay valid for the duration of `sendmsg`.
+        let ret = unsafe {
+            syscall6(
+                SYS_SENDMSG,
+                sock_arg,
+                (&raw const msg).addr(),
+                MSG_NOSIGNAL,
+                0,
+                0,
+                0,
+            )
+        };
+        if ret < 0 {
+            let err = errno_from_ret(ret);
+            if err == EINTR {
+                continue;
+            }
+            return Err(io::Error::from_raw_os_error(err));
+        }
+        return usize::try_from(ret).map_err(|_| io::Error::from_raw_os_error(22));
+    }
+}
+
+pub fn recv_with_fd_native(
+    sock: BorrowedFd<'_>,
+    buf: &mut [u8],
+) -> io::Result<(usize, Option<OwnedFd>)> {
+    let sock_arg = fd_to_arg(sock.as_raw_fd()).map_err(io::Error::from_raw_os_error)?;
+    let mut cmsg_buf = CmsgBuf([0_u8; 256]);
+    let mut iov = KernelIoVec {
+        iov_base: buf.as_mut_ptr(),
+        iov_len: buf.len(),
+    };
+    let mut msg = KernelMsgHdr {
+        msg_name: ptr::null_mut(),
+        msg_namelen: 0,
+        _pad0: 0,
+        msg_iov: &raw mut iov,
+        msg_iovlen: 1,
+        msg_control: cmsg_buf.0.as_mut_ptr(),
+        msg_controllen: size_of_val(&cmsg_buf),
+        msg_flags: 0,
+        _pad1: 0,
+    };
+
+    let n = loop {
+        // SAFETY: `msg`, `iov`, `buf`, and `cmsg_buf` are valid writable buffers for `recvmsg`.
+        let ret = unsafe {
+            syscall6(
+                SYS_RECVMSG,
+                sock_arg,
+                (&raw mut msg).addr(),
+                MSG_CMSG_CLOEXEC,
+                0,
+                0,
+                0,
+            )
+        };
+        if ret < 0 {
+            let err = errno_from_ret(ret);
+            if err == EINTR {
+                continue;
+            }
+            return Err(io::Error::from_raw_os_error(err));
+        }
+        break usize::try_from(ret).map_err(|_| io::Error::from_raw_os_error(22))?;
+    };
+
+    let ctrl_len = msg.msg_controllen.min(size_of_val(&cmsg_buf));
+    let hdr_size = size_of::<KernelCmsgHdr>();
+    let hdr_aligned = cmsg_align(hdr_size);
+    let mut offset = 0_usize;
+    let mut received_fd: Option<OwnedFd> = None;
+
+    while offset + hdr_size <= ctrl_len {
+        // SAFETY: `offset + hdr_size <= ctrl_len <= 256` and `offset` is 8-byte aligned.
+        let hdr =
+            unsafe { ptr::read_unaligned(cmsg_buf.0.as_ptr().add(offset).cast::<KernelCmsgHdr>()) };
+        if hdr.len < hdr_size || offset.saturating_add(hdr.len) > ctrl_len {
+            break;
+        }
+        if hdr.level == i32::try_from(SOL_SOCKET).unwrap_or(1) && hdr.ty == SCM_RIGHTS {
+            let data_start = offset + hdr_aligned;
+            let data_end = offset + hdr.len;
+            let mut pos = data_start;
+            while pos + size_of::<i32>() <= data_end {
+                let mut raw_fd = -1_i32;
+                // SAFETY: `pos + 4 <= data_end <= ctrl_len <= 256`.
+                unsafe {
+                    ptr::copy_nonoverlapping(
+                        cmsg_buf.0.as_ptr().add(pos),
+                        (&raw mut raw_fd).cast::<u8>(),
+                        size_of::<i32>(),
+                    );
+                }
+                if raw_fd >= 0 {
+                    if received_fd.is_none() {
+                        // SAFETY: Kernel transferred ownership of this fresh FD via `SCM_RIGHTS`.
+                        received_fd = Some(unsafe { OwnedFd::from_raw_fd(raw_fd) });
+                    } else {
+                        sys_close(raw_fd);
+                    }
+                }
+                pos += size_of::<i32>();
+            }
+        }
+        let step = cmsg_align(hdr.len);
+        if step == 0 {
+            break;
+        }
+        offset = offset.saturating_add(step);
+    }
+
+    Ok((n, received_fd))
+}
+
+pub fn clear_cloexec_native(fd: BorrowedFd<'_>) -> io::Result<()> {
+    let fd_arg = fd_to_arg(fd.as_raw_fd()).map_err(io::Error::from_raw_os_error)?;
+    // SAFETY: `F_GETFD` queries descriptor flags on a live `BorrowedFd`.
+    let flags = unsafe { syscall6(SYS_FCNTL, fd_arg, F_GETFD, 0, 0, 0, 0) };
+    if flags < 0 {
+        return Err(io::Error::from_raw_os_error(errno_from_ret(flags)));
+    }
+    let updated = usize::try_from(flags).unwrap_or(0) & !FD_CLOEXEC;
+    // SAFETY: `F_SETFD` updates descriptor flags on a live `BorrowedFd`.
+    let ret = unsafe { syscall6(SYS_FCNTL, fd_arg, F_SETFD, updated, 0, 0, 0) };
+    if ret < 0 {
+        return Err(io::Error::from_raw_os_error(errno_from_ret(ret)));
+    }
+    Ok(())
 }
 
 pub struct RawBinderClient {

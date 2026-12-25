@@ -20,6 +20,14 @@ use std::fs::File;
 use std::io::{self, Read};
 use std::time::Duration;
 
+/// Kernel-verified Unix domain socket peer credentials (`SO_PEERCRED`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PeerCred {
+    pub pid: i32,
+    pub uid: u32,
+    pub gid: u32,
+}
+
 /// Kernel-scoped remote `IBinder` handle returned by `IServiceManager`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ServiceHandle(pub u32);
@@ -1494,6 +1502,126 @@ pub fn raw_probe_reply(
     req_words: &[i32],
 ) -> Result<RawProbeReply, BinderError> {
     BinderClient::open()?.raw_probe_reply(service, iface, tx_code, req_words)
+}
+
+/// Returns the effective UID of the current process via `getuid(2)`.
+#[must_use]
+pub fn current_uid() -> u32 {
+    #[cfg(all(
+        any(target_arch = "aarch64", target_arch = "x86_64"),
+        any(target_os = "android", target_os = "linux")
+    ))]
+    {
+        sys::current_uid_native()
+    }
+    #[cfg(not(all(
+        any(target_arch = "aarch64", target_arch = "x86_64"),
+        any(target_os = "android", target_os = "linux")
+    )))]
+    {
+        u32::MAX
+    }
+}
+
+/// Reads kernel-verified `SO_PEERCRED` credentials from a connected Unix domain socket.
+///
+/// Fails closed if `getsockopt` fails or returns uninitialized credentials.
+///
+/// # Errors
+/// Returns an [`io::Error`] on unsupported platforms or socket/credential errors.
+#[cfg(unix)]
+pub fn peer_cred(fd: std::os::fd::BorrowedFd<'_>) -> io::Result<PeerCred> {
+    #[cfg(all(
+        any(target_arch = "aarch64", target_arch = "x86_64"),
+        any(target_os = "android", target_os = "linux")
+    ))]
+    {
+        sys::peer_cred_native(fd)
+    }
+    #[cfg(not(all(
+        any(target_arch = "aarch64", target_arch = "x86_64"),
+        any(target_os = "android", target_os = "linux")
+    )))]
+    {
+        let _ = fd;
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
+}
+
+/// Sends `data` together with a single file descriptor over a Unix socket using `SCM_RIGHTS`.
+///
+/// # Errors
+/// Returns an [`io::Error`] if `data` is empty, unsupported, or `sendmsg` fails.
+#[cfg(unix)]
+pub fn send_with_fd(
+    sock: std::os::fd::BorrowedFd<'_>,
+    data: &[u8],
+    fd_to_send: std::os::fd::BorrowedFd<'_>,
+) -> io::Result<usize> {
+    #[cfg(all(
+        any(target_arch = "aarch64", target_arch = "x86_64"),
+        any(target_os = "android", target_os = "linux")
+    ))]
+    {
+        sys::send_with_fd_native(sock, data, fd_to_send)
+    }
+    #[cfg(not(all(
+        any(target_arch = "aarch64", target_arch = "x86_64"),
+        any(target_os = "android", target_os = "linux")
+    )))]
+    {
+        let _ = (sock, data, fd_to_send);
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
+}
+
+/// Receives payload bytes and an optional `SCM_RIGHTS` file descriptor (opened `FD_CLOEXEC`).
+///
+/// # Errors
+/// Returns an [`io::Error`] on unsupported platforms or `recvmsg` failure.
+#[cfg(unix)]
+pub fn recv_with_fd(
+    sock: std::os::fd::BorrowedFd<'_>,
+    buf: &mut [u8],
+) -> io::Result<(usize, Option<std::os::fd::OwnedFd>)> {
+    #[cfg(all(
+        any(target_arch = "aarch64", target_arch = "x86_64"),
+        any(target_os = "android", target_os = "linux")
+    ))]
+    {
+        sys::recv_with_fd_native(sock, buf)
+    }
+    #[cfg(not(all(
+        any(target_arch = "aarch64", target_arch = "x86_64"),
+        any(target_os = "android", target_os = "linux")
+    )))]
+    {
+        let _ = (sock, buf);
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
+}
+
+/// Clears `FD_CLOEXEC` on `fd` so an explicitly handed-off descriptor survives `execve`.
+///
+/// # Errors
+/// Returns an [`io::Error`] on unsupported platforms or `fcntl` failure.
+#[cfg(unix)]
+pub fn clear_cloexec(fd: std::os::fd::BorrowedFd<'_>) -> io::Result<()> {
+    #[cfg(all(
+        any(target_arch = "aarch64", target_arch = "x86_64"),
+        any(target_os = "android", target_os = "linux")
+    ))]
+    {
+        sys::clear_cloexec_native(fd)
+    }
+    #[cfg(not(all(
+        any(target_arch = "aarch64", target_arch = "x86_64"),
+        any(target_os = "android", target_os = "linux")
+    )))]
+    {
+        let _ = fd;
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
 }
 
 /// Polls up to two borrowed file descriptors with sub-millisecond precision via `ppoll(2)`.

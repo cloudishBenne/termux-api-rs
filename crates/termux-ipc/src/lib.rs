@@ -1,21 +1,75 @@
-//! Pure-Rust fast-path IPC transport for Android Termux and `Termux:API`.
+//! Pure-Rust fast-path IPC transport for Android `TermuxRS` (`dev.cloudish.termuxrs`) and
+//! legacy `Termux:API`.
 //!
-//! Uses a 3-tier fail-closed hierarchy:
-//! 1. Direct `/dev/binder` (`SHELL_COMMAND_TRANSACTION` via `termux-binder`) + zero-thread
-//!    non-blocking abstract Unix sockets (`ppoll(2)`).
-//! 2. `/system/bin/cmd` + kernel-blocking abstract Unix sockets.
-//! 3. Caller fallback to stock `/data/data/com.termux/files/usr/bin/termux-*`.
+//! Uses a fail-closed hierarchy:
+//! 1. Direct `/dev/binder` AIDL fast paths (`IClipboard`, `IPowerManager`, `IAudioService`,
+//!    `IVibratorManagerService`, `IDisplayManager`).
+//! 2. Freezer-resistant private `0600` Unix socket bridge (`$PREFIX/var/run/termuxrs-bridge.sock`,
+//!    `SO_PEERCRED`, 4-byte-LE versioned framing, `SCM_RIGHTS`, `ppoll(2)` + `IActivityManager`
+//!    wake-up for `dev.cloudish.termuxrs`).
+//! 3. Legacy `Termux:API` abstract Unix socket + `/dev/binder` / `/system/bin/cmd` fallback when
+//!    explicitly running in the legacy `com.termux` profile.
+
+pub mod bridge;
 
 use std::env;
 use std::error::Error;
 use std::fmt;
 use std::time::Duration;
 
+pub use bridge::{
+    BRIDGE_HEADER_LEN, BRIDGE_MAGIC, BRIDGE_PROTO_VERSION, BRIDGE_SOCKET_REL_PATH, BridgeEndpoint,
+    BridgeExtraValue, BridgeFrame, BridgeFrameKind, BridgeRequest, BridgeResponse,
+    DEFAULT_BRIDGE_TIMEOUT, FLAG_HAS_FD, MAX_BRIDGE_FRAME_BYTES, MAX_UNIX_SOCKET_PATH_BYTES,
+    PeerPolicy, SHIZUKU_SHELL_UID, TERMUXRS_BRIDGE_WAKE_ACTION, TERMUXRS_PACKAGE, TERMUXRS_SERVICE,
+    build_bridge_wake_args, resolve_bridge_endpoint, resolve_process_bridge_endpoint,
+};
+
 pub const ANDROID_CMD_BIN: &str = "/system/bin/cmd";
 pub const TERMUX_API_RECEIVER: &str = "com.termux.api/.TermuxApiReceiver";
 pub const TERMUX_SERVICE: &str = "com.termux/com.termux.app.TermuxService";
-pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
+pub const DEFAULT_TIMEOUT: Duration = DEFAULT_BRIDGE_TIMEOUT;
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+
+/// Active runtime profile controlling bridge vs legacy `com.termux.api` routing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuntimeProfile {
+    /// `TermuxRS` single-APK profile (`dev.cloudish.termuxrs`) using `termuxrs-bridge.sock`.
+    TermuxRs,
+    /// Legacy upstream `com.termux` + `com.termux.api` split-APK profile.
+    LegacyTermux,
+}
+
+/// Resolves the active [`RuntimeProfile`] from explicit package/prefix/bridge environment markers.
+///
+/// Defaults to [`RuntimeProfile::TermuxRs`] unless legacy `com.termux` is explicitly configured
+/// without `TERMUXRS_BRIDGE_SOCK`.
+#[must_use]
+pub fn resolve_runtime_profile() -> RuntimeProfile {
+    if env::var("TERMUXRS_BRIDGE_SOCK").is_ok_and(|v| !v.is_empty()) {
+        return RuntimeProfile::TermuxRs;
+    }
+    for var in ["TERMUX_API_RS_PACKAGE", "TERMUX_APP__PACKAGE_NAME"] {
+        if let Ok(pkg) = env::var(var)
+            && !pkg.is_empty()
+        {
+            return if pkg == "com.termux" || pkg == "com.termux.api" {
+                RuntimeProfile::LegacyTermux
+            } else {
+                RuntimeProfile::TermuxRs
+            };
+        }
+    }
+    if let Ok(prefix) = env::var("PREFIX") {
+        if prefix.contains(TERMUXRS_PACKAGE) {
+            return RuntimeProfile::TermuxRs;
+        }
+        if prefix.contains("/com.termux/") {
+            return RuntimeProfile::LegacyTermux;
+        }
+    }
+    RuntimeProfile::TermuxRs
+}
 
 #[derive(Debug)]
 pub enum IpcError {
@@ -24,6 +78,7 @@ pub enum IpcError {
     PayloadTooLarge { size: usize, limit: usize },
     Unavailable(String),
     CommandFailed(String),
+    InvalidInput(String),
 }
 
 impl fmt::Display for IpcError {
@@ -36,6 +91,7 @@ impl fmt::Display for IpcError {
             }
             Self::Unavailable(msg) => write!(f, "transport unavailable: {msg}"),
             Self::CommandFailed(msg) => write!(f, "command failed: {msg}"),
+            Self::InvalidInput(msg) => write!(f, "invalid input: {msg}"),
         }
     }
 }
@@ -55,11 +111,13 @@ impl From<std::io::Error> for IpcError {
     }
 }
 
-/// Request descriptor for a `com.termux.api/.TermuxApiReceiver` broadcast.
+/// Request descriptor for a `TermuxRS` bridge or legacy `Termux:API` invocation.
 #[derive(Debug, Clone)]
 pub struct ApiRequest {
     pub method: String,
+    pub action: Option<String>,
     pub extras: Vec<String>,
+    pub typed_extras: Vec<(String, BridgeExtraValue)>,
     pub stdin_payload: Option<Vec<u8>>,
     pub timeout: Duration,
     pub max_output_bytes: usize,
@@ -72,7 +130,9 @@ impl ApiRequest {
     pub fn new(method: impl Into<String>) -> Self {
         Self {
             method: method.into(),
+            action: None,
             extras: Vec::new(),
+            typed_extras: Vec::new(),
             stdin_payload: None,
             timeout: DEFAULT_TIMEOUT,
             max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
@@ -82,10 +142,20 @@ impl ApiRequest {
     }
 
     #[must_use]
+    pub fn action(mut self, action: &str) -> Self {
+        self.action = Some(action.to_owned());
+        self.extras.push("-a".to_owned());
+        self.extras.push(action.to_owned());
+        self
+    }
+
+    #[must_use]
     pub fn extra_str(mut self, key: &str, value: &str) -> Self {
         self.extras.push("--es".to_owned());
         self.extras.push(key.to_owned());
         self.extras.push(value.to_owned());
+        self.typed_extras
+            .push((key.to_owned(), BridgeExtraValue::String(value.to_owned())));
         self
     }
 
@@ -95,6 +165,8 @@ impl ApiRequest {
         self.extras.push(key.to_owned());
         self.extras
             .push(if value { "true" } else { "false" }.to_owned());
+        self.typed_extras
+            .push((key.to_owned(), BridgeExtraValue::Bool(value)));
         self
     }
 
@@ -103,6 +175,19 @@ impl ApiRequest {
         self.extras.push("--ei".to_owned());
         self.extras.push(key.to_owned());
         self.extras.push(value.to_string());
+        let typed =
+            i32::try_from(value).map_or(BridgeExtraValue::Int64(value), BridgeExtraValue::Int32);
+        self.typed_extras.push((key.to_owned(), typed));
+        self
+    }
+
+    #[must_use]
+    pub fn extra_long(mut self, key: &str, value: i64) -> Self {
+        self.extras.push("--el".to_owned());
+        self.extras.push(key.to_owned());
+        self.extras.push(value.to_string());
+        self.typed_extras
+            .push((key.to_owned(), BridgeExtraValue::Int64(value)));
         self
     }
 
@@ -111,6 +196,35 @@ impl ApiRequest {
         self.extras.push("--ef".to_owned());
         self.extras.push(key.to_owned());
         self.extras.push(value.to_string());
+        #[allow(clippy::cast_possible_truncation)]
+        self.typed_extras
+            .push((key.to_owned(), BridgeExtraValue::Float32(value as f32)));
+        self
+    }
+
+    #[must_use]
+    pub fn extra_str_array(mut self, key: &str, values: &[String]) -> Self {
+        let escaped: Vec<String> = values.iter().map(|s| s.replace(',', "\\,")).collect();
+        self.extras.push("--esa".to_owned());
+        self.extras.push(key.to_owned());
+        self.extras.push(escaped.join(","));
+        self.typed_extras.push((
+            key.to_owned(),
+            BridgeExtraValue::StringArray(values.to_vec()),
+        ));
+        self
+    }
+
+    #[must_use]
+    pub fn extra_int_array(mut self, key: &str, values: &[i32]) -> Self {
+        let csv: Vec<String> = values.iter().map(i32::to_string).collect();
+        self.extras.push("--eia".to_owned());
+        self.extras.push(key.to_owned());
+        self.extras.push(csv.join(","));
+        self.typed_extras.push((
+            key.to_owned(),
+            BridgeExtraValue::Int32Array(values.to_vec()),
+        ));
         self
     }
 
@@ -126,7 +240,22 @@ impl ApiRequest {
         self.extras.push("--ela".to_owned());
         self.extras.push(key.to_owned());
         self.extras.push(csv);
+        self.typed_extras.push((
+            key.to_owned(),
+            BridgeExtraValue::Int64Array(values.to_vec()),
+        ));
         self
+    }
+
+    /// Converts this [`ApiRequest`] into a typed binary [`BridgeRequest`].
+    #[must_use]
+    pub fn to_bridge_request(&self) -> BridgeRequest {
+        BridgeRequest {
+            method: self.method.clone(),
+            action: self.action.clone(),
+            extras: self.typed_extras.clone(),
+            stdin_payload: self.stdin_payload.clone().unwrap_or_default(),
+        }
     }
 
     #[must_use]
@@ -185,18 +314,20 @@ pub fn parse_euid_from_proc_status(status: &str) -> Option<u32> {
     euid_str.parse::<u32>().ok()
 }
 
-/// Resolves the Android calling package matching the current UID:
-/// `"com.android.shell"` when running under `adb shell` (`euid == 2000`),
-/// and `"com.termux"` in all normal Termux / app contexts.
+/// Resolves the Android calling package matching the current UID and runtime profile:
+/// `"com.android.shell"` when running under `adb shell` / Shizuku (`euid == 2000`),
+/// `"dev.cloudish.termuxrs"` under the `TermuxRS` profile, or `"com.termux"` in legacy mode.
 #[must_use]
 pub fn resolve_calling_package() -> &'static str {
-    const AID_SHELL: u32 = 2000;
     if let Ok(status) = std::fs::read_to_string("/proc/self/status")
-        && parse_euid_from_proc_status(&status) == Some(AID_SHELL)
+        && parse_euid_from_proc_status(&status) == Some(SHIZUKU_SHELL_UID)
     {
         return "com.android.shell";
     }
-    "com.termux"
+    match resolve_runtime_profile() {
+        RuntimeProfile::TermuxRs => TERMUXRS_PACKAGE,
+        RuntimeProfile::LegacyTermux => "com.termux",
+    }
 }
 
 /// Validates `TERMUX__USER_ID` identically to upstream Termux shell scripts.
@@ -244,6 +375,31 @@ pub fn build_broadcast_args(req: &ApiRequest, in_sock: &str, out_sock: &str) -> 
     args
 }
 
+/// Builds `/system/bin/cmd` argv for starting the profile-appropriate foreground/background
+/// service (`dev.cloudish.termuxrs/.service.TermuxRsService` in `TermuxRS` profile, or legacy
+/// `com.termux/com.termux.app.TermuxService`).
+#[must_use]
+pub fn build_service_args_for_profile(
+    profile: RuntimeProfile,
+    subcommand: &str,
+    action: &str,
+    user_id: &str,
+) -> Vec<String> {
+    let service = match profile {
+        RuntimeProfile::TermuxRs => TERMUXRS_SERVICE,
+        RuntimeProfile::LegacyTermux => TERMUX_SERVICE,
+    };
+    vec![
+        "activity".to_owned(),
+        subcommand.to_owned(),
+        "--user".to_owned(),
+        user_id.to_owned(),
+        "-a".to_owned(),
+        action.to_owned(),
+        service.to_owned(),
+    ]
+}
+
 /// Builds `/system/bin/cmd` argv for starting `TermuxService` with an action.
 #[must_use]
 pub fn build_service_args(action: &str, user_id: &str) -> Vec<String> {
@@ -269,9 +425,71 @@ pub fn build_service_args_with_subcommand(
     ]
 }
 
+/// Validates an optional Android package name or `package/class` component name
+/// for `android.intent.action.VIEW` intents.
+///
+/// Rejects empty strings, leading `-` option flags, whitespace, NUL, control
+/// characters, and any characters outside `[A-Za-z0-9._$/]`, with at most one `/`.
+///
+/// # Errors
+/// Returns [`IpcError::InvalidInput`] if `component` is not a valid Android package
+/// or `package/class` identifier.
+pub fn validate_view_component(component: &str) -> Result<&str, IpcError> {
+    if component.is_empty() {
+        return Err(IpcError::InvalidInput(
+            "component must not be empty".to_owned(),
+        ));
+    }
+    if component.starts_with('-') {
+        return Err(IpcError::InvalidInput(
+            "component must not start with '-'".to_owned(),
+        ));
+    }
+    if !component
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'$' | b'/'))
+    {
+        return Err(IpcError::InvalidInput(
+            "component contains invalid characters".to_owned(),
+        ));
+    }
+    if let Some((pkg, cls)) = component.split_once('/') {
+        if pkg.is_empty()
+            || cls.is_empty()
+            || cls.contains('/')
+            || pkg.starts_with('.')
+            || pkg.ends_with('.')
+            || pkg.contains("..")
+            || cls.ends_with('.')
+            || cls.contains("..")
+        {
+            return Err(IpcError::InvalidInput(
+                "component must be a valid Android package/class name".to_owned(),
+            ));
+        }
+    } else if component.starts_with('.') || component.ends_with('.') || component.contains("..") {
+        return Err(IpcError::InvalidInput(
+            "component must be a valid Android package name".to_owned(),
+        ));
+    }
+    Ok(component)
+}
+
+fn view_component_flag(component: &str) -> &'static str {
+    if component.contains('/') { "-n" } else { "-p" }
+}
+
 /// Builds `/system/bin/cmd` argv for `android.intent.action.VIEW` URL opening.
-#[must_use]
-pub fn build_view_args(url: &str, component: Option<&str>, user_id: &str) -> Vec<String> {
+///
+/// # Errors
+/// Returns [`IpcError::InvalidInput`] if `component` is not a valid Android package
+/// or `package/class` identifier.
+pub fn build_view_args(
+    url: &str,
+    component: Option<&str>,
+    user_id: &str,
+) -> Result<Vec<String>, IpcError> {
+    let validated_component = component.map(validate_view_component).transpose()?;
     let mut args = vec![
         "activity".to_owned(),
         "start".to_owned(),
@@ -282,10 +500,11 @@ pub fn build_view_args(url: &str, component: Option<&str>, user_id: &str) -> Vec
         "-d".to_owned(),
         url.to_owned(),
     ];
-    if let Some(comp) = component {
+    if let Some(comp) = validated_component {
+        args.push(view_component_flag(comp).to_owned());
         args.push(comp.to_owned());
     }
-    args
+    Ok(args)
 }
 
 /// Target brightness value for `termux-brightness`.
@@ -342,9 +561,10 @@ pub fn format_volume_json(entries: &[(&str, i32, i32)]) -> Vec<u8> {
 mod android {
     use super::{
         ANDROID_CMD_BIN, AUDIO_STREAMS, ApiRequest, BrightnessTarget, DirectClipboardDecision,
-        IpcError, build_broadcast_args, build_service_args, build_service_args_with_subcommand,
-        build_view_args, classify_direct_clipboard_get, format_volume_json, parse_audio_stream,
-        resolve_calling_package, resolve_user_id,
+        IpcError, RuntimeProfile, build_broadcast_args, build_view_args,
+        classify_direct_clipboard_get, format_volume_json, parse_audio_stream,
+        resolve_calling_package, resolve_runtime_profile, resolve_user_id, validate_view_component,
+        view_component_flag,
     };
     use std::env;
     use std::fmt::Write as _;
@@ -1086,6 +1306,14 @@ mod android {
     }
 
     pub fn invoke_api(req: &ApiRequest) -> Result<Vec<u8>, IpcError> {
+        if resolve_runtime_profile() == RuntimeProfile::TermuxRs {
+            let bridge_req = req.to_bridge_request();
+            let resp = crate::bridge::invoke_bridge(&bridge_req, req.timeout)?;
+            if let Some(err) = resp.error {
+                return Err(IpcError::CommandFailed(err));
+            }
+            return Ok(resp.stdout);
+        }
         if binder_enabled()
             && let BinderAttempt::Done(res) = try_invoke_api_binder(req)
         {
@@ -1191,6 +1419,11 @@ mod android {
 
     pub fn start_service(action: &str, timeout: Duration) -> Result<(), IpcError> {
         let uid = resolve_user_id();
+        let profile = resolve_runtime_profile();
+        let service = match profile {
+            RuntimeProfile::TermuxRs => super::TERMUXRS_SERVICE,
+            RuntimeProfile::LegacyTermux => super::TERMUX_SERVICE,
+        };
 
         if binder_enabled() {
             let shell_args = [
@@ -1199,7 +1432,7 @@ mod android {
                 uid.as_str(),
                 "-a",
                 action,
-                super::TERMUX_SERVICE,
+                service,
             ];
             match try_binder_activity_strs(&shell_args) {
                 BinderAttempt::Done(Ok(())) => return Ok(()),
@@ -1210,7 +1443,7 @@ mod android {
                         uid.as_str(),
                         "-a",
                         action,
-                        super::TERMUX_SERVICE,
+                        service,
                     ];
                     if let BinderAttempt::Done(res) = try_binder_activity_strs(&fg_shell_args) {
                         return res;
@@ -1221,12 +1454,16 @@ mod android {
             }
         }
 
-        let args = build_service_args(action, &uid);
+        let args = super::build_service_args_for_profile(profile, "start-service", action, &uid);
         match run_cmd_only(&args, timeout) {
             Ok(()) => Ok(()),
             Err(IpcError::CommandFailed(_)) => {
-                let fg_args =
-                    build_service_args_with_subcommand("start-foreground-service", action, &uid);
+                let fg_args = super::build_service_args_for_profile(
+                    profile,
+                    "start-foreground-service",
+                    action,
+                    &uid,
+                );
                 run_cmd_only(&fg_args, timeout)
             }
             Err(err) => Err(err),
@@ -1311,6 +1548,7 @@ mod android {
         component: Option<&str>,
         timeout: Duration,
     ) -> Result<(), IpcError> {
+        let validated_component = component.map(validate_view_component).transpose()?;
         let uid = resolve_user_id();
         if binder_enabled() {
             let mut shell_args = [
@@ -1322,9 +1560,11 @@ mod android {
                 "-d",
                 url,
                 "",
+                "",
             ];
-            let slice = if let Some(comp) = component {
-                shell_args[7] = comp;
+            let slice = if let Some(comp) = validated_component {
+                shell_args[7] = view_component_flag(comp);
+                shell_args[8] = comp;
                 &shell_args[..]
             } else {
                 &shell_args[..7]
@@ -1333,7 +1573,7 @@ mod android {
                 return res;
             }
         }
-        let args = build_view_args(url, component, &uid);
+        let args = build_view_args(url, validated_component, &uid)?;
         run_cmd_only(&args, timeout)
     }
 
@@ -1452,12 +1692,25 @@ mod android {
     }
 }
 
-/// Invokes a `Termux:API` receiver method over abstract Unix sockets + `/dev/binder`
-/// (with automatic `/system/bin/cmd` fallback).
+/// Invokes a `TermuxRS` bridge or legacy `Termux:API` request.
+///
+/// Under [`RuntimeProfile::TermuxRs`] (the default when `TERMUXRS_BRIDGE_SOCK` or the
+/// `dev.cloudish.termuxrs` prefix is active), routes directly over the Freezer-resistant
+/// `termuxrs-bridge.sock` on all Unix platforms without touching `com.termux.api`.
 ///
 /// # Errors
-/// Returns an [`IpcError`] on non-Android platforms, transport failure, timeout, or oversize output.
+/// Returns an [`IpcError`] on transport failure, timeout, peer rejection, or oversize output.
 pub fn invoke_api(req: &ApiRequest) -> Result<Vec<u8>, IpcError> {
+    #[cfg(unix)]
+    if resolve_runtime_profile() == RuntimeProfile::TermuxRs {
+        let bridge_req = req.to_bridge_request();
+        let resp = bridge::invoke_bridge(&bridge_req, req.timeout)?;
+        if let Some(err) = resp.error {
+            return Err(IpcError::CommandFailed(err));
+        }
+        return Ok(resp.stdout);
+    }
+
     #[cfg(any(
         target_os = "android",
         all(target_os = "linux", target_arch = "aarch64")
@@ -1472,9 +1725,20 @@ pub fn invoke_api(req: &ApiRequest) -> Result<Vec<u8>, IpcError> {
     {
         let _ = req;
         Err(IpcError::Unavailable(
-            "native Termux:API IPC requires target_os = \"android\"".to_owned(),
+            "native Termux:API IPC requires TermuxRS bridge or target_os = \"android\"".to_owned(),
         ))
     }
+}
+
+/// Invokes a `TermuxRS` bridge request and returns the full [`BridgeResponse`] including exit code
+/// and optional `SCM_RIGHTS` file descriptor.
+///
+/// # Errors
+/// Returns an [`IpcError`] on transport failure, timeout, peer rejection, or protocol error.
+#[cfg(unix)]
+pub fn invoke_api_response(req: &ApiRequest) -> Result<BridgeResponse, IpcError> {
+    let bridge_req = req.to_bridge_request();
+    bridge::invoke_bridge(&bridge_req, req.timeout)
 }
 
 /// Reads clipboard text via direct `android.content.IClipboard` `/dev/binder` IPC
@@ -1553,21 +1817,23 @@ pub fn start_service(action: &str, timeout: Duration) -> Result<(), IpcError> {
 /// Opens a URL via `android.intent.action.VIEW` over `/dev/binder` (falling back to `/system/bin/cmd`).
 ///
 /// # Errors
-/// Returns an [`IpcError`] on non-Android platforms, transport failure, or non-zero exit status.
+/// Returns [`IpcError::InvalidInput`] if `component` is invalid, or another [`IpcError`]
+/// on non-Android platforms, transport failure, or non-zero exit status.
 pub fn start_view(url: &str, component: Option<&str>, timeout: Duration) -> Result<(), IpcError> {
+    let validated_component = component.map(validate_view_component).transpose()?;
     #[cfg(any(
         target_os = "android",
         all(target_os = "linux", target_arch = "aarch64")
     ))]
     {
-        android::start_view(url, component, timeout)
+        android::start_view(url, validated_component, timeout)
     }
     #[cfg(not(any(
         target_os = "android",
         all(target_os = "linux", target_arch = "aarch64")
     )))]
     {
-        let _ = (url, component, timeout);
+        let _ = (url, validated_component, timeout);
         Err(IpcError::Unavailable(
             "native Android VIEW intent requires target_os = \"android\"".to_owned(),
         ))
@@ -1676,9 +1942,10 @@ pub fn brightness_set(target: BrightnessTarget) -> Result<(), IpcError> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ApiRequest, DirectClipboardDecision, build_broadcast_args, build_service_args,
-        build_service_args_with_subcommand, build_view_args, classify_direct_clipboard_get,
-        format_volume_json, parse_audio_stream, parse_euid_from_proc_status, sanitize_user_id,
+        ApiRequest, DEFAULT_TIMEOUT, DirectClipboardDecision, IpcError, build_broadcast_args,
+        build_service_args, build_service_args_with_subcommand, build_view_args,
+        classify_direct_clipboard_get, format_volume_json, parse_audio_stream,
+        parse_euid_from_proc_status, sanitize_user_id, start_view, validate_view_component,
     };
 
     #[test]
@@ -1789,7 +2056,17 @@ mod tests {
         );
         assert_eq!(wake_fg[1], "start-foreground-service");
 
-        let view = build_view_args("https://example.invalid", None, "0");
+        let wake_rs = super::build_service_args_for_profile(
+            super::RuntimeProfile::TermuxRs,
+            "start-foreground-service",
+            super::TERMUXRS_BRIDGE_WAKE_ACTION,
+            "0",
+        );
+        assert!(wake_rs.iter().any(|a| a == super::TERMUXRS_SERVICE));
+        assert!(!wake_rs.iter().any(|a| a.contains("com.termux")));
+
+        let view = build_view_args("https://example.invalid", None, "0")
+            .expect("none component should succeed");
         assert_eq!(
             view,
             vec![
@@ -1803,6 +2080,104 @@ mod tests {
                 "https://example.invalid",
             ]
         );
+    }
+
+    #[test]
+    fn view_component_validation_accepts_valid_packages_and_components() {
+        for valid in [
+            "com.android.chrome",
+            "com.android.chrome/com.google.android.apps.chrome.Main",
+            "com.example/.MainActivity",
+            "com.example/.MainActivity$Inner",
+            "com.example_app/com.example_app.Main$1",
+        ] {
+            assert_eq!(validate_view_component(valid).ok(), Some(valid));
+        }
+
+        let pkg_args = build_view_args("https://example.invalid", Some("com.android.chrome"), "0")
+            .expect("valid package should succeed");
+        assert_eq!(
+            pkg_args,
+            vec![
+                "activity",
+                "start",
+                "--user",
+                "0",
+                "-a",
+                "android.intent.action.VIEW",
+                "-d",
+                "https://example.invalid",
+                "-p",
+                "com.android.chrome",
+            ]
+        );
+
+        let comp_args = build_view_args(
+            "https://example.invalid",
+            Some("com.example/.MainActivity"),
+            "0",
+        )
+        .expect("valid component should succeed");
+        assert_eq!(
+            comp_args,
+            vec![
+                "activity",
+                "start",
+                "--user",
+                "0",
+                "-a",
+                "android.intent.action.VIEW",
+                "-d",
+                "https://example.invalid",
+                "-n",
+                "com.example/.MainActivity",
+            ]
+        );
+    }
+
+    #[test]
+    fn view_component_validation_rejects_option_injection_and_malformed_values() {
+        for invalid in [
+            "",
+            "--grant-read-uri-permission",
+            "-n",
+            "-p",
+            "com.example --grant-read-uri-permission",
+            "com.example\n--grant",
+            "com.example\tfoo",
+            "com.example\0",
+            "/MainActivity",
+            "com.example/",
+            "com.example/a/b",
+            ".",
+            "..",
+            ".com.example",
+            "com.example.",
+            "com.example/.",
+            "com.example/..Main",
+        ] {
+            assert!(
+                matches!(
+                    validate_view_component(invalid),
+                    Err(IpcError::InvalidInput(_))
+                ),
+                "expected InvalidInput for {invalid:?}"
+            );
+            assert!(
+                matches!(
+                    build_view_args("https://example.invalid", Some(invalid), "0"),
+                    Err(IpcError::InvalidInput(_))
+                ),
+                "expected build_view_args InvalidInput for {invalid:?}"
+            );
+            assert!(
+                matches!(
+                    start_view("https://example.invalid", Some(invalid), DEFAULT_TIMEOUT),
+                    Err(IpcError::InvalidInput(_))
+                ),
+                "expected start_view InvalidInput for {invalid:?}"
+            );
+        }
     }
 
     #[test]

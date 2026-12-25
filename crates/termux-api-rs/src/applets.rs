@@ -5,15 +5,16 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use termux_ipc::{
-    ApiRequest, BrightnessTarget, brightness_set, invoke_api, parse_audio_stream, vibrate,
-    volume_list, volume_set,
+    ApiRequest, BridgeExtraValue, BrightnessTarget, brightness_set, invoke_api, parse_audio_stream,
+    vibrate, volume_list, volume_set,
 };
 
-use crate::{GetoptsResult, fallback_stock, parse_getopts_h};
+use crate::{AppletError, GetoptsResult, fallback_stock, parse_getopts_h};
 
 const TOAST_STDIN_TIMEOUT: Duration = Duration::from_secs(3);
+const NOTIFICATION_STDIN_TIMEOUT: Duration = Duration::from_secs(3);
 const TTS_SPEAK_TIMEOUT: Duration = Duration::from_secs(300);
-const MAX_STDIN_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_STDIN_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum ToastParse {
@@ -61,18 +62,20 @@ pub enum BrightnessParse {
     Set(BrightnessTarget),
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub enum NotificationParse {
     Help,
+    HelpActions,
     Run {
         req: ApiRequestSpec,
         has_content: bool,
     },
 }
 
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq)]
 pub struct ApiRequestSpec {
     pub extras: Vec<String>,
+    pub typed_extras: Vec<(String, BridgeExtraValue)>,
 }
 
 impl ApiRequestSpec {
@@ -80,6 +83,8 @@ impl ApiRequestSpec {
         self.extras.push("--es".to_owned());
         self.extras.push(key.to_owned());
         self.extras.push(value.to_owned());
+        self.typed_extras
+            .push((key.to_owned(), BridgeExtraValue::String(value.to_owned())));
     }
 
     fn push_bool(&mut self, key: &str, value: bool) {
@@ -87,12 +92,17 @@ impl ApiRequestSpec {
         self.extras.push(key.to_owned());
         self.extras
             .push(if value { "true" } else { "false" }.to_owned());
+        self.typed_extras
+            .push((key.to_owned(), BridgeExtraValue::Bool(value)));
     }
 
     fn push_int(&mut self, key: &str, value: i64) {
         self.extras.push("--ei".to_owned());
         self.extras.push(key.to_owned());
         self.extras.push(value.to_string());
+        let typed =
+            i32::try_from(value).map_or(BridgeExtraValue::Int64(value), BridgeExtraValue::Int32);
+        self.typed_extras.push((key.to_owned(), typed));
     }
 
     fn push_long_array(&mut self, key: &str, values: &[i64]) {
@@ -100,10 +110,14 @@ impl ApiRequestSpec {
         self.extras.push("--ela".to_owned());
         self.extras.push(key.to_owned());
         self.extras.push(csv.join(","));
+        self.typed_extras.push((
+            key.to_owned(),
+            BridgeExtraValue::Int64Array(values.to_vec()),
+        ));
     }
 }
 
-fn next_short_opt_value(
+pub(crate) fn next_short_opt_value(
     applet: &str,
     opt: char,
     rest: &str,
@@ -119,7 +133,7 @@ fn next_short_opt_value(
         .ok_or_else(|| format!("{applet}: option -{opt} requires an argument"))
 }
 
-fn next_long_opt_value(
+pub(crate) fn next_long_opt_value(
     applet: &str,
     flag: &str,
     inline: Option<&str>,
@@ -278,8 +292,10 @@ fn read_stdin_with_timeout(_timeout: Duration) -> Result<Vec<u8>, String> {
 ///
 /// # Errors
 /// Returns an error string on invalid flags, I/O error, or transport + fallback failure.
-pub fn run_toast(args: &[String]) -> Result<(), String> {
-    let (background, text_color, gravity, short, positional) = match parse_toast_args(args)? {
+pub fn run_toast(args: &[String]) -> Result<(), AppletError> {
+    let (background, text_color, gravity, short, positional) = match parse_toast_args(args)
+        .map_err(AppletError::fail)?
+    {
         ToastParse::Help => {
             println!(
                 "Usage: termux-toast [-b color] [-c color] [-g pos] [-s] [text]\nShow text in a Toast (a transient popup).\nThe text to show is either supplied as arguments or read from stdin if no arguments are given.\n -h  show this help\n -b  set background color (default: gray)\n -c  set text color (default: white)\n -g  set position of toast: [top, middle, or bottom] (default: middle)\n -s  only show the toast for a short while"
@@ -296,7 +312,10 @@ pub fn run_toast(args: &[String]) -> Result<(), String> {
     };
 
     let (raw_text, from_stdin) = if positional.is_empty() {
-        (read_stdin_with_timeout(TOAST_STDIN_TIMEOUT)?, true)
+        (
+            read_stdin_with_timeout(TOAST_STDIN_TIMEOUT).map_err(AppletError::fail)?,
+            true,
+        )
     } else {
         (positional.join(" ").into_bytes(), false)
     };
@@ -318,10 +337,11 @@ pub fn run_toast(args: &[String]) -> Result<(), String> {
 
     match invoke_api(&req) {
         Ok(_) => Ok(()),
-        Err(_) => fallback_stock(
+        Err(err) => fallback_stock(
             "termux-toast",
             args,
             from_stdin.then_some(payload.as_slice()),
+            &err,
         ),
     }
 }
@@ -381,14 +401,27 @@ fn resolve_abs_image_path(path: &str) -> String {
     )
 }
 
+#[derive(Default)]
+struct NotificationParseState {
+    spec: ApiRequestSpec,
+    has_content: bool,
+    has_id: bool,
+    has_ongoing: bool,
+}
+
+enum LongFlagOutcome {
+    Continue,
+    Help,
+    HelpActions,
+}
+
 fn apply_notification_long_flag(
     flag: &str,
     inline: Option<&str>,
     args: &[String],
     idx: &mut usize,
-    spec: &mut ApiRequestSpec,
-    has_content: &mut bool,
-) -> Result<bool, String> {
+    state: &mut NotificationParseState,
+) -> Result<LongFlagOutcome, String> {
     if let Some(key) = match flag {
         "--action" => Some("action"),
         "--button1" => Some("button_text_1"),
@@ -410,36 +443,49 @@ fn apply_notification_long_flag(
         _ => None,
     } {
         let val = next_long_opt_value("termux-notification", flag, inline, args, idx)?;
-        spec.push_str(key, &val);
-        return Ok(false);
+        if key == "id" {
+            state.has_id = true;
+        }
+        state.spec.push_str(key, &val);
+        return Ok(LongFlagOutcome::Continue);
     }
 
     match flag {
-        "--help" => return Ok(true),
-        "--alert-once" => spec.push_bool("alert-once", true),
-        "--ongoing" => spec.push_bool("ongoing", true),
-        "--sound" => spec.push_bool("sound", true),
+        "--help" => return Ok(LongFlagOutcome::Help),
+        "--help-actions" => return Ok(LongFlagOutcome::HelpActions),
+        "--alert-once" => state.spec.push_bool("alert-once", true),
+        "--ongoing" => {
+            state.has_ongoing = true;
+            state.spec.push_bool("ongoing", true);
+        }
+        "--sound" => state.spec.push_bool("sound", true),
         "--content" => {
             let val = next_long_opt_value("termux-notification", flag, inline, args, idx)?;
-            spec.push_str("content", &val);
-            *has_content = true;
+            state.spec.push_str("content", &val);
+            state.has_content = true;
         }
         "--image-path" => {
             let raw = next_long_opt_value("termux-notification", flag, inline, args, idx)?;
-            spec.push_str("image-path", &resolve_abs_image_path(&raw));
+            state
+                .spec
+                .push_str("image-path", &resolve_abs_image_path(&raw));
         }
         "--led-color" => {
             let c = next_long_opt_value("termux-notification", flag, inline, args, idx)?;
             validate_hex_color(&c)?;
-            spec.push_str("led-color", &c);
+            state.spec.push_str("led-color", &c);
         }
         "--led-off" => {
             let raw = next_long_opt_value("termux-notification", flag, inline, args, idx)?;
-            spec.push_int("led-off", parse_positive_int(flag, &raw)?);
+            state
+                .spec
+                .push_int("led-off", parse_positive_int(flag, &raw)?);
         }
         "--led-on" => {
             let raw = next_long_opt_value("termux-notification", flag, inline, args, idx)?;
-            spec.push_int("led-on", parse_positive_int(flag, &raw)?);
+            state
+                .spec
+                .push_int("led-on", parse_positive_int(flag, &raw)?);
         }
         "--priority" => {
             let prio = next_long_opt_value("termux-notification", flag, inline, args, idx)?;
@@ -448,7 +494,7 @@ fn apply_notification_long_flag(
                     "termux-notification: invalid --priority {prio:?} (expected high, low, max, min, or default)"
                 ));
             }
-            spec.push_str("priority", &prio);
+            state.spec.push_str("priority", &prio);
         }
         "--type" => {
             let kind = next_long_opt_value("termux-notification", flag, inline, args, idx)?;
@@ -457,16 +503,16 @@ fn apply_notification_long_flag(
                     "termux-notification: invalid --type {kind:?} (expected default or media)"
                 ));
             }
-            spec.push_str("type", &kind);
+            state.spec.push_str("type", &kind);
         }
         "--vibrate" => {
             let raw = next_long_opt_value("termux-notification", flag, inline, args, idx)?;
             let pat = parse_vibrate_pattern(&raw)?;
-            spec.push_long_array("vibrate", &pat);
+            state.spec.push_long_array("vibrate", &pat);
         }
         other => return Err(format!("termux-notification: unrecognized option {other}")),
     }
-    Ok(false)
+    Ok(LongFlagOutcome::Continue)
 }
 
 /// Parses the complete upstream GNU `getopt` flag set of `termux-notification`.
@@ -474,8 +520,7 @@ fn apply_notification_long_flag(
 /// # Errors
 /// Returns an error string on unknown options, missing values, invalid formats, or extra args.
 pub fn parse_notification_args(args: &[String]) -> Result<NotificationParse, String> {
-    let mut spec = ApiRequestSpec::default();
-    let mut has_content = false;
+    let mut state = NotificationParseState::default();
     let mut idx = 0;
 
     while idx < args.len() {
@@ -495,15 +540,10 @@ pub fn parse_notification_args(args: &[String]) -> Result<NotificationParse, Str
             } else {
                 arg.clone()
             };
-            if apply_notification_long_flag(
-                &full_flag,
-                inline,
-                args,
-                &mut idx,
-                &mut spec,
-                &mut has_content,
-            )? {
-                return Ok(NotificationParse::Help);
+            match apply_notification_long_flag(&full_flag, inline, args, &mut idx, &mut state)? {
+                LongFlagOutcome::Help => return Ok(NotificationParse::Help),
+                LongFlagOutcome::HelpActions => return Ok(NotificationParse::HelpActions),
+                LongFlagOutcome::Continue => {}
             }
             idx += 1;
             continue;
@@ -517,18 +557,19 @@ pub fn parse_notification_args(args: &[String]) -> Result<NotificationParse, Str
                     'c' => {
                         let v =
                             next_short_opt_value("termux-notification", ch, rest, args, &mut idx)?;
-                        spec.push_str("content", &v);
-                        has_content = true;
+                        state.spec.push_str("content", &v);
+                        state.has_content = true;
                     }
                     'i' => {
                         let v =
                             next_short_opt_value("termux-notification", ch, rest, args, &mut idx)?;
-                        spec.push_str("id", &v);
+                        state.has_id = true;
+                        state.spec.push_str("id", &v);
                     }
                     't' => {
                         let v =
                             next_short_opt_value("termux-notification", ch, rest, args, &mut idx)?;
-                        spec.push_str("title", &v);
+                        state.spec.push_str("title", &v);
                     }
                     other => {
                         return Err(format!("termux-notification: invalid option -{other}"));
@@ -543,9 +584,13 @@ pub fn parse_notification_args(args: &[String]) -> Result<NotificationParse, Str
         ));
     }
 
+    if state.has_ongoing && !state.has_id {
+        return Err("termux-notification: --ongoing requires -i/--id".to_owned());
+    }
+
     Ok(NotificationParse::Run {
-        req: spec,
-        has_content,
+        req: state.spec,
+        has_content: state.has_content,
     })
 }
 
@@ -553,11 +598,17 @@ pub fn parse_notification_args(args: &[String]) -> Result<NotificationParse, Str
 ///
 /// # Errors
 /// Returns an error string on invalid flags, stdin read failure, or transport + fallback failure.
-pub fn run_notification(args: &[String]) -> Result<(), String> {
-    let (spec, has_content) = match parse_notification_args(args)? {
+pub fn run_notification(args: &[String]) -> Result<(), AppletError> {
+    let (spec, has_content) = match parse_notification_args(args).map_err(AppletError::fail)? {
         NotificationParse::Help => {
             println!(
-                "Usage: termux-notification [options]\nDisplay a system notification. Content text is specified using -c/--content or read from stdin.\n  --action action          action to execute when pressing the notification\n  --alert-once             do not alert when the notification is edited\n  --button1 text           text to show on the first notification button\n  --button1-action action  action to execute on the first notification button\n  --button2 text           text to show on the second notification button\n  --button2-action action  action to execute on the second notification button\n  --button3 text           text to show on the third notification button\n  --button3-action action  action to execute on the third notification button\n  -c/--content content     content to show in the notification\n  --channel id             notification channel id\n  --group group            notification group\n  -h/--help                show this help\n  -i/--id id               notification id\n  --icon icon-name         set the icon that shows up in the status bar\n  --image-path path        path to an image to display in the notification\n  --led-color rrggbb       color of the blinking led as RRGGBB\n  --led-off milliseconds   number of milliseconds for the LED to be off\n  --led-on milliseconds    number of milliseconds for the LED to be on\n  --media-next action      action to execute on the media-next button\n  --media-pause action     action to execute on the media-pause button\n  --media-play action      action to execute on the media-play button\n  --media-previous action  action to execute on the media-previous button\n  --on-delete action       action to execute when the notification is cleared\n  --ongoing                pin the notification\n  --priority prio          high/low/max/min/default\n  --sound                  play a sound with the notification\n  -t/--title title         notification title to show\n  --type type              notification style (default/media)\n  --vibrate pattern        vibrate pattern, comma separated as in 500,1000,200"
+                "Usage: termux-notification [options]\nDisplay a system notification. Content text is specified using -c/--content or read from stdin.\n  --action action          action to execute when pressing the notification\n  --alert-once             do not alert when the notification is edited\n  --button1 text           text to show on the first notification button\n  --button1-action action  action to execute on the first notification button\n  --button2 text           text to show on the second notification button\n  --button2-action action  action to execute on the second notification button\n  --button3 text           text to show on the third notification button\n  --button3-action action  action to execute on the third notification button\n  -c/--content content     content to show in the notification\n  --channel id             notification channel id\n  --group group            notification group\n  -h/--help                show this help\n  --help-actions           show help on notification actions and TERMUX_NOTIFICATION_REPLY\n  -i/--id id               notification id\n  --icon icon-name         set the icon that shows up in the status bar\n  --image-path path        path to an image to display in the notification\n  --led-color rrggbb       color of the blinking led as RRGGBB\n  --led-off milliseconds   number of milliseconds for the LED to be off\n  --led-on milliseconds    number of milliseconds for the LED to be on\n  --media-next action      action to execute on the media-next button\n  --media-pause action     action to execute on the media-pause button\n  --media-play action      action to execute on the media-play button\n  --media-previous action  action to execute on the media-previous button\n  --on-delete action       action to execute when the notification is cleared\n  --ongoing                pin the notification (requires --id)\n  --priority prio          high/low/max/min/default\n  --sound                  play a sound with the notification\n  -t/--title title         notification title to show\n  --type type              notification style (default/media)\n  --vibrate pattern        vibrate pattern, comma separated as in 500,1000,200"
+            );
+            return Ok(());
+        }
+        NotificationParse::HelpActions => {
+            println!(
+                "Notification actions run via the TermuxRS shell.\nDirect-reply button actions receive user text literally in the TERMUX_NOTIFICATION_REPLY environment variable (never shell-interpolated)."
             );
             return Ok(());
         }
@@ -567,23 +618,20 @@ pub fn run_notification(args: &[String]) -> Result<(), String> {
     let stdin_bytes = if has_content {
         None
     } else {
-        let mut buf = Vec::new();
-        io::stdin()
-            .take(MAX_STDIN_BYTES as u64)
-            .read_to_end(&mut buf)
-            .map_err(|err| format!("stdin read failed: {err}"))?;
-        Some(buf)
+        let raw = read_stdin_with_timeout(NOTIFICATION_STDIN_TIMEOUT).map_err(AppletError::fail)?;
+        Some(trim_trailing_newlines(raw))
     };
 
     let mut req = ApiRequest::new("Notification");
     req.extras.extend(spec.extras);
+    req.typed_extras.extend(spec.typed_extras);
     if let Some(ref bytes) = stdin_bytes {
         req = req.stdin_payload(bytes.clone());
     }
 
     match invoke_api(&req) {
         Ok(_) => Ok(()),
-        Err(_) => fallback_stock("termux-notification", args, stdin_bytes.as_deref()),
+        Err(err) => fallback_stock("termux-notification", args, stdin_bytes.as_deref(), &err),
     }
 }
 
@@ -591,8 +639,8 @@ pub fn run_notification(args: &[String]) -> Result<(), String> {
 ///
 /// # Errors
 /// Returns an error string on invalid flags, stdout write error, or transport + fallback failure.
-pub fn run_tts_engines(args: &[String]) -> Result<(), String> {
-    let positional = match parse_getopts_h("termux-tts-engines", args)? {
+pub fn run_tts_engines(args: &[String]) -> Result<(), AppletError> {
+    let positional = match parse_getopts_h("termux-tts-engines", args).map_err(AppletError::fail)? {
         GetoptsResult::Help => {
             println!(
                 "Usage: termux-tts-engines\nGet information about the available text-to-speech (TTS) engines.\nThe name of an engine may be given to the termux-tts-speak command using the -e option."
@@ -602,17 +650,17 @@ pub fn run_tts_engines(args: &[String]) -> Result<(), String> {
         GetoptsResult::Positional(pos) => pos,
     };
     if !positional.is_empty() {
-        return Err("termux-tts-engines: too many arguments".to_owned());
+        return Err(AppletError::fail("termux-tts-engines: too many arguments"));
     }
     let req = ApiRequest::new("TextToSpeech").extra_str("engine", "LIST_AVAILABLE");
     match invoke_api(&req) {
         Ok(bytes) => {
             io::stdout()
                 .write_all(&bytes)
-                .map_err(|err| format!("stdout write failed: {err}"))?;
+                .map_err(|err| AppletError::fail(format!("stdout write failed: {err}")))?;
             Ok(())
         }
-        Err(_) => fallback_stock("termux-tts-engines", args, None),
+        Err(err) => fallback_stock("termux-tts-engines", args, None, &err),
     }
 }
 
@@ -686,8 +734,8 @@ pub fn parse_tts_speak_args(args: &[String]) -> Result<TtsSpeakParse, String> {
 ///
 /// # Errors
 /// Returns an error string on invalid flags, stdin read failure, or transport + fallback failure.
-pub fn run_tts_speak(args: &[String]) -> Result<(), String> {
-    let parsed = match parse_tts_speak_args(args)? {
+pub fn run_tts_speak(args: &[String]) -> Result<(), AppletError> {
+    let parsed = match parse_tts_speak_args(args).map_err(AppletError::fail)? {
         TtsSpeakParse::Help => {
             println!(
                 "Usage: termux-tts-speak [-e engine] [-l language] [-n region] [-v variant] [-p pitch] [-r rate] [-s stream] [text-to-speak]\nSpeak text with a system text-to-speech (TTS) engine. The text to speak is either supplied as arguments or read from stdin if no arguments are given.\n  -e engine    TTS engine to use (see termux-tts-engines)\n  -l language  language to speak in (may be unsupported by the engine)\n  -n region    region of language to speak in\n  -v variant   variant of the language to speak in\n  -p pitch     pitch to use in speech. 1.0 is the normal pitch\n  -r rate      speech rate to use. 1.0 is the normal speech rate\n  -s stream    audio stream to use (default: NOTIFICATION)"
@@ -714,7 +762,7 @@ pub fn run_tts_speak(args: &[String]) -> Result<(), String> {
         io::stdin()
             .take(MAX_STDIN_BYTES as u64)
             .read_to_end(&mut buf)
-            .map_err(|err| format!("stdin read failed: {err}"))?;
+            .map_err(|err| AppletError::fail(format!("stdin read failed: {err}")))?;
         (buf, true)
     } else {
         (positional.join(" ").into_bytes(), false)
@@ -747,10 +795,11 @@ pub fn run_tts_speak(args: &[String]) -> Result<(), String> {
 
     match invoke_api(&req) {
         Ok(_) => Ok(()),
-        Err(_) => fallback_stock(
+        Err(err) => fallback_stock(
             "termux-tts-speak",
             args,
             from_stdin.then_some(payload.as_slice()),
+            &err,
         ),
     }
 }
@@ -803,8 +852,8 @@ pub fn parse_vibrate_args(args: &[String]) -> Result<VibrateParse, String> {
 ///
 /// # Errors
 /// Returns an error string on invalid flags or transport + fallback failure.
-pub fn run_vibrate(args: &[String]) -> Result<(), String> {
-    let (duration_ms, force) = match parse_vibrate_args(args)? {
+pub fn run_vibrate(args: &[String]) -> Result<(), AppletError> {
+    let (duration_ms, force) = match parse_vibrate_args(args).map_err(AppletError::fail)? {
         VibrateParse::Help => {
             println!(
                 "Usage: termux-vibrate [-d duration] [-f]\nVibrate the device.\n  -d duration  the duration to vibrate in ms (default: 1000)\n  -f           force vibration even in silent mode"
@@ -815,7 +864,7 @@ pub fn run_vibrate(args: &[String]) -> Result<(), String> {
     };
     match vibrate(duration_ms, force) {
         Ok(()) => Ok(()),
-        Err(_) => fallback_stock("termux-vibrate", args, None),
+        Err(err) => fallback_stock("termux-vibrate", args, None, &err),
     }
 }
 
@@ -857,8 +906,8 @@ pub fn parse_volume_args(args: &[String]) -> Result<VolumeParse, String> {
 ///
 /// # Errors
 /// Returns an error string on invalid arguments, stdout failure, or transport + fallback failure.
-pub fn run_volume(args: &[String]) -> Result<(), String> {
-    match parse_volume_args(args)? {
+pub fn run_volume(args: &[String]) -> Result<(), AppletError> {
+    match parse_volume_args(args).map_err(AppletError::fail)? {
         VolumeParse::Help => {
             println!(
                 "Usage: termux-volume [stream volume]\nChange volume of audio stream.\nValid audio streams are: alarm, call, music, notification, ring, system.\nCalled without arguments, shows information about each audio stream."
@@ -868,12 +917,12 @@ pub fn run_volume(args: &[String]) -> Result<(), String> {
         VolumeParse::List => match volume_list() {
             Ok(bytes) => io::stdout()
                 .write_all(&bytes)
-                .map_err(|err| format!("stdout write failed: {err}")),
-            Err(_) => fallback_stock("termux-volume", args, None),
+                .map_err(|err| AppletError::fail(format!("stdout write failed: {err}"))),
+            Err(err) => fallback_stock("termux-volume", args, None, &err),
         },
         VolumeParse::Set { stream, volume } => match volume_set(&stream, volume) {
             Ok(()) => Ok(()),
-            Err(_) => fallback_stock("termux-volume", args, None),
+            Err(err) => fallback_stock("termux-volume", args, None, &err),
         },
     }
 }
@@ -906,8 +955,8 @@ pub fn parse_brightness_args(args: &[String]) -> Result<BrightnessParse, String>
 ///
 /// # Errors
 /// Returns an error string on invalid arguments or transport + fallback failure.
-pub fn run_brightness(args: &[String]) -> Result<(), String> {
-    let target = match parse_brightness_args(args)? {
+pub fn run_brightness(args: &[String]) -> Result<(), AppletError> {
+    let target = match parse_brightness_args(args).map_err(AppletError::fail)? {
         BrightnessParse::Help => {
             println!(
                 "Usage: termux-brightness brightness\nSet the screen brightness between 0 and 255 or auto"
@@ -918,7 +967,7 @@ pub fn run_brightness(args: &[String]) -> Result<(), String> {
     };
     match brightness_set(target) {
         Ok(()) => Ok(()),
-        Err(_) => fallback_stock("termux-brightness", args, None),
+        Err(err) => fallback_stock("termux-brightness", args, None, &err),
     }
 }
 

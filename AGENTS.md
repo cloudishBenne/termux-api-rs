@@ -41,4 +41,3 @@ For each applet or batch:
 ## Offene PRs zuerst (Pflicht-Einstieg vor neuer Arbeit)
 - Vor neuen Änderungen immer zuerst offene Pull Requests prüfen (`gh pr list --state open`), relevante PRs lokal auschecken/pullen und gegen die Repo-Build-/Test-Gates sowie die Arbeitsregeln bewerten (inkl. Stitch-Loop-PRs).
 - Gute PRs gezielt übernehmen bzw. Konflikte/Duplikate sauber auflösen, statt parallel gegen offene PRs zu entwickeln.
-- Bei sicherheitsrelevanten oder heiklen PRs (Auth, Krypto, IPC, `unsafe`/FFI, Parser, Systemgrenzen) bei Bedarf unabhängig über `daybreak-sub` (bzw. `codex exec --cyber-access-program daybreak_blue -m gpt-6-sol`) reviewen lassen.

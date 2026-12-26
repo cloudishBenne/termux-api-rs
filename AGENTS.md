@@ -37,3 +37,7 @@ For each applet or batch:
 3. Run `cargo xtask check && cargo xtask android-clippy && cargo xtask deploy --ssh <host> --target android`.
 4. Verify exact output/exit-code parity and benchmark native vs. stock on-device.
 5. Update `docs/PERFORMANCE.md` and `CHANGELOG.md`, open PR, wait for green CI, squash-merge.
+
+## Offene PRs zuerst (Pflicht-Einstieg vor neuer Arbeit)
+- Vor neuen Änderungen immer zuerst offene Pull Requests prüfen (`gh pr list --state open`), relevante PRs lokal auschecken/pullen und gegen die Repo-Build-/Test-Gates sowie die Arbeitsregeln bewerten (inkl. Stitch-Loop-PRs).
+- Gute PRs gezielt übernehmen bzw. Konflikte/Duplikate sauber auflösen, statt parallel gegen offene PRs zu entwickeln.

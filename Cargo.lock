@@ -30,5 +30,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "termux-rpc"
+version = "0.1.0"
+dependencies = [
+ "termux-binder",
+ "termux-ipc",
+]
+
+[[package]]
 name = "xtask"
 version = "0.1.0"

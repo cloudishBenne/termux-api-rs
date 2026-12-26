@@ -1,33 +1,88 @@
-//! Encapsulated `aarch64` Linux/Android raw `svc #0` syscalls and `/dev/binder` client.
+//! Encapsulated `aarch64` / `x86_64` Linux/Android raw syscalls and `/dev/binder` client.
 
 #![allow(unsafe_code)]
 
 use std::arch::asm;
 use std::io;
-use std::os::fd::{AsRawFd, BorrowedFd};
+use std::mem::{size_of, size_of_val};
+use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::parcel::{
-    CLIPBOARD_GET_PRIMARY_CLIP_TX, CLIPBOARD_SET_PRIMARY_CLIP_TX, INTERFACE_TX, PING_TX,
-    POWER_ACQUIRE_WAKE_LOCK_TX, POWER_RELEASE_WAKE_LOCK_TX, ParcelBuf, SHELL_COMMAND_TX,
-    SM_CHECK_SERVICE_TX, TF_ACCEPT_FDS, build_acquire_wake_lock_parcel,
-    build_get_primary_clip_parcel, build_release_wake_lock_parcel, build_set_primary_clip_parcel,
-    classify_shell_output, decode_clip_data_text, decode_string16, extract_handles,
+    AUDIO_GET_RINGER_MODE_EXTERNAL_TX, AUDIO_GET_STREAM_MAX_VOLUME_TX,
+    AUDIO_GET_STREAM_MIN_VOLUME_TX, AUDIO_GET_STREAM_VOLUME_TX, AUDIO_IS_STREAM_MUTE_TX,
+    AUDIO_SET_STREAM_VOLUME_TX, CLIPBOARD_GET_PRIMARY_CLIP_TX, CLIPBOARD_SET_PRIMARY_CLIP_TX,
+    DISPLAY_GET_BRIGHTNESS_TX, DISPLAY_GET_DISPLAY_IDS_TX, DISPLAY_GET_STABLE_DISPLAY_SIZE_TX,
+    DISPLAY_SET_BRIGHTNESS_TX, INTERFACE_TX, PING_TX, POWER_ACQUIRE_WAKE_LOCK_TX,
+    POWER_RELEASE_WAKE_LOCK_TX, ParcelBuf, SHELL_COMMAND_TX, SM_CHECK_SERVICE_TX, TF_ACCEPT_FDS,
+    VIBRATOR_CANCEL_VIBRATE_TX, VIBRATOR_GET_CAPABILITIES_TX, VIBRATOR_GET_IDS_TX,
+    VIBRATOR_IS_VIBRATING_TX, VIBRATOR_VIBRATE_TX, build_acquire_wake_lock_parcel,
+    build_audio_empty_parcel, build_audio_set_stream_volume_parcel,
+    build_audio_stream_query_parcel, build_display_get_ids_parcel,
+    build_display_get_stable_size_parcel, build_display_id_parcel,
+    build_display_set_brightness_parcel, build_get_primary_clip_parcel,
+    build_release_wake_lock_parcel, build_set_primary_clip_parcel,
+    build_set_primary_clip_parcel_aosp, build_vibrator_cancel_parcel, build_vibrator_empty_parcel,
+    build_vibrator_is_vibrating_parcel, build_vibrator_vibrate_oneshot_parcel,
+    classify_shell_output, decode_bool_reply, decode_clip_data_text, decode_f32_reply,
+    decode_i32_array_reply, decode_i32_reply, decode_point_reply, decode_string16, extract_handles,
 };
-use crate::{BinderError, ParcelReply, PollEvents, ServiceHandle};
+use crate::{BinderError, ParcelReply, PeerCred, PollEvents, ServiceHandle};
 
-const SYS_IOCTL: usize = 29;
-const SYS_OPENAT: usize = 56;
-const SYS_CLOSE: usize = 57;
-const SYS_PIPE2: usize = 59;
-const SYS_READ: usize = 63;
-const SYS_PPOLL: usize = 73;
-const SYS_GETPID: usize = 172;
-const SYS_MUNMAP: usize = 215;
-const SYS_MMAP: usize = 222;
-const SYS_GETRANDOM: usize = 278;
+#[cfg(target_arch = "aarch64")]
+mod nr {
+    pub const SYS_FCNTL: usize = 25;
+    pub const SYS_IOCTL: usize = 29;
+    pub const SYS_OPENAT: usize = 56;
+    pub const SYS_CLOSE: usize = 57;
+    pub const SYS_PIPE2: usize = 59;
+    pub const SYS_READ: usize = 63;
+    pub const SYS_PPOLL: usize = 73;
+    pub const SYS_GETPID: usize = 172;
+    pub const SYS_GETUID: usize = 174;
+    pub const SYS_GETSOCKOPT: usize = 209;
+    pub const SYS_SENDMSG: usize = 211;
+    pub const SYS_RECVMSG: usize = 212;
+    pub const SYS_MUNMAP: usize = 215;
+    pub const SYS_MMAP: usize = 222;
+    pub const SYS_GETRANDOM: usize = 278;
+}
+
+#[cfg(target_arch = "x86_64")]
+mod nr {
+    pub const SYS_READ: usize = 0;
+    pub const SYS_CLOSE: usize = 3;
+    pub const SYS_MMAP: usize = 9;
+    pub const SYS_MUNMAP: usize = 11;
+    pub const SYS_IOCTL: usize = 16;
+    pub const SYS_GETPID: usize = 39;
+    pub const SYS_SENDMSG: usize = 46;
+    pub const SYS_RECVMSG: usize = 47;
+    pub const SYS_GETSOCKOPT: usize = 55;
+    pub const SYS_FCNTL: usize = 72;
+    pub const SYS_GETUID: usize = 102;
+    pub const SYS_OPENAT: usize = 257;
+    pub const SYS_PPOLL: usize = 271;
+    pub const SYS_PIPE2: usize = 293;
+    pub const SYS_GETRANDOM: usize = 318;
+}
+
+use nr::{
+    SYS_CLOSE, SYS_FCNTL, SYS_GETPID, SYS_GETRANDOM, SYS_GETSOCKOPT, SYS_GETUID, SYS_IOCTL,
+    SYS_MMAP, SYS_MUNMAP, SYS_OPENAT, SYS_PIPE2, SYS_PPOLL, SYS_READ, SYS_RECVMSG, SYS_SENDMSG,
+};
+
+const SOL_SOCKET: usize = 1;
+const SO_PEERCRED: usize = 17;
+const SCM_RIGHTS: i32 = 1;
+const MSG_NOSIGNAL: usize = 0x4000;
+const MSG_CMSG_CLOEXEC: usize = 0x4000_0000;
+const F_GETFD: usize = 1;
+const F_SETFD: usize = 2;
+const FD_CLOEXEC: usize = 1;
 
 const AT_FDCWD: usize = usize::MAX - 99;
 const O_RDWR: usize = 2;
@@ -71,6 +126,7 @@ const BR_ONEWAY_SPAM_SUSPECT: u32 = 0x0000_7213;
 const BR_TRANSACTION_PENDING_FROZEN: u32 = 0x0000_7214;
 
 static WAKE_LOCK_TOKEN_ANCHOR: u8 = 0xA5;
+static VIBRATOR_TOKEN_ANCHOR: u8 = 0x5A;
 
 #[repr(C)]
 #[derive(Default)]
@@ -112,6 +168,49 @@ struct KernelTimespec {
     tv_nsec: i64,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct KernelUcred {
+    pid: i32,
+    uid: u32,
+    gid: u32,
+}
+
+#[repr(C)]
+struct KernelIoVec {
+    iov_base: *mut u8,
+    iov_len: usize,
+}
+
+#[repr(C)]
+struct KernelMsgHdr {
+    msg_name: *mut u8,
+    msg_namelen: u32,
+    _pad0: u32,
+    msg_iov: *mut KernelIoVec,
+    msg_iovlen: usize,
+    msg_control: *mut u8,
+    msg_controllen: usize,
+    msg_flags: i32,
+    _pad1: i32,
+}
+
+#[repr(C)]
+struct KernelCmsgHdr {
+    len: usize,
+    level: i32,
+    ty: i32,
+}
+
+#[repr(C, align(8))]
+struct CmsgBuf<const N: usize>([u8; N]);
+
+const fn cmsg_align(len: usize) -> usize {
+    const ALIGN: usize = size_of::<usize>();
+    (len + ALIGN - 1) & !(ALIGN - 1)
+}
+
+#[cfg(target_arch = "aarch64")]
 #[inline]
 unsafe fn syscall6(
     nr: usize,
@@ -134,6 +233,38 @@ unsafe fn syscall6(
             in("x3") a3,
             in("x4") a4,
             in("x5") a5,
+            options(nostack),
+        );
+    }
+    ret
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn syscall6(
+    nr: usize,
+    a0: usize,
+    a1: usize,
+    a2: usize,
+    a3: usize,
+    a4: usize,
+    a5: usize,
+) -> isize {
+    let ret: isize;
+    // SAFETY: Caller upholds the Linux x86_64 kernel ABI contract for syscall `nr`.
+    // The x86_64 `syscall` instruction clobbers `rcx` and `r11`.
+    unsafe {
+        asm!(
+            "syscall",
+            inout("rax") nr => ret,
+            in("rdi") a0,
+            in("rsi") a1,
+            in("rdx") a2,
+            in("r10") a3,
+            in("r8") a4,
+            in("r9") a5,
+            out("rcx") _,
+            out("r11") _,
             options(nostack),
         );
     }
@@ -169,8 +300,14 @@ fn sys_openat(nul_terminated_path: &[u8], flags: usize) -> Result<i32, i32> {
 }
 
 fn sys_getpid() -> i32 {
-    // SAFETY: `SYS_GETPID` (172 on aarch64) takes no arguments and always returns the current PID.
+    // SAFETY: `SYS_GETPID` (172 on aarch64, 39 on x86_64) takes no arguments and always returns the current PID.
     let ret = unsafe { syscall6(SYS_GETPID, 0, 0, 0, 0, 0, 0) };
+    i32::try_from(ret).unwrap_or(-1)
+}
+
+fn sys_getuid() -> i32 {
+    // SAFETY: `SYS_GETUID` (174 on aarch64, 102 on x86_64) takes no arguments and always returns the current UID.
+    let ret = unsafe { syscall6(SYS_GETUID, 0, 0, 0, 0, 0, 0) };
     i32::try_from(ret).unwrap_or(-1)
 }
 
@@ -196,10 +333,12 @@ fn sys_mmap_ro(len: usize, fd: i32) -> Result<usize, i32> {
     let fd_arg = fd_to_arg(fd)?;
     // SAFETY: Requests a kernel-chosen (`addr = 0`) read-only private Binder buffer mapping.
     let ret = unsafe { syscall6(SYS_MMAP, 0, len, PROT_READ, MAP_PRIVATE, fd_arg, 0) };
-    if ret <= 0 {
-        Err(if ret == 0 { 12 } else { errno_from_ret(ret) })
+    if (-4095..0).contains(&ret) {
+        Err(errno_from_ret(ret))
+    } else if ret == 0 {
+        Err(12)
     } else {
-        usize::try_from(ret).map_err(|_| 12)
+        Ok(usize::from_ne_bytes(ret.to_ne_bytes()))
     }
 }
 
@@ -240,7 +379,7 @@ fn sys_read(fd: i32, buf: &mut [u8]) -> Result<usize, i32> {
     }
 }
 
-pub fn fill_random_aarch64(buf: &mut [u8]) -> Result<(), BinderError> {
+pub fn fill_random_native(buf: &mut [u8]) -> Result<(), BinderError> {
     let mut filled = 0;
     while filled < buf.len() {
         let tail = &mut buf[filled..];
@@ -276,7 +415,7 @@ pub fn fill_random_aarch64(buf: &mut [u8]) -> Result<(), BinderError> {
     Ok(())
 }
 
-pub fn poll_fds_aarch64(
+pub fn poll_fds_native(
     fd0: Option<(BorrowedFd<'_>, PollEvents)>,
     fd1: Option<(BorrowedFd<'_>, PollEvents)>,
     timeout: Duration,
@@ -324,6 +463,237 @@ pub fn poll_fds_aarch64(
         }
         return Ok((PollEvents(pfds[0].revents), PollEvents(pfds[1].revents)));
     }
+}
+
+pub fn current_uid_native() -> u32 {
+    u32::try_from(sys_getuid()).unwrap_or(u32::MAX)
+}
+
+pub fn peer_cred_native(fd: BorrowedFd<'_>) -> io::Result<PeerCred> {
+    let fd_arg = fd_to_arg(fd.as_raw_fd()).map_err(io::Error::from_raw_os_error)?;
+    let mut cred = KernelUcred {
+        pid: -1,
+        uid: u32::MAX,
+        gid: u32::MAX,
+    };
+    let mut optlen = u32::try_from(size_of::<KernelUcred>()).unwrap_or(12);
+    // SAFETY: `cred` and `optlen` are valid stack-allocated writable objects for `SO_PEERCRED`.
+    let ret = unsafe {
+        syscall6(
+            SYS_GETSOCKOPT,
+            fd_arg,
+            SOL_SOCKET,
+            SO_PEERCRED,
+            (&raw mut cred).addr(),
+            (&raw mut optlen).addr(),
+            0,
+        )
+    };
+    if ret < 0 {
+        return Err(io::Error::from_raw_os_error(errno_from_ret(ret)));
+    }
+    if usize::try_from(optlen).unwrap_or(0) != size_of::<KernelUcred>()
+        || cred.uid == u32::MAX
+        || cred.gid == u32::MAX
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "SO_PEERCRED returned incomplete or uninitialized credentials",
+        ));
+    }
+    Ok(PeerCred {
+        pid: cred.pid,
+        uid: cred.uid,
+        gid: cred.gid,
+    })
+}
+
+pub fn send_with_fd_native(
+    sock: BorrowedFd<'_>,
+    data: &[u8],
+    fd_to_send: BorrowedFd<'_>,
+) -> io::Result<usize> {
+    if data.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "SCM_RIGHTS sendmsg requires at least 1 payload byte",
+        ));
+    }
+    let sock_arg = fd_to_arg(sock.as_raw_fd()).map_err(io::Error::from_raw_os_error)?;
+    let raw_fd = fd_to_send.as_raw_fd();
+    let hdr_len = cmsg_align(size_of::<KernelCmsgHdr>());
+    let cmsg_len = hdr_len + size_of::<i32>();
+    let cmsg_space = cmsg_align(cmsg_len);
+    let mut cmsg_buf = CmsgBuf([0_u8; 64]);
+    if cmsg_space > size_of_val(&cmsg_buf) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "cmsg control buffer too small",
+        ));
+    }
+
+    let cmsg_hdr = KernelCmsgHdr {
+        len: cmsg_len,
+        level: i32::try_from(SOL_SOCKET).unwrap_or(1),
+        ty: SCM_RIGHTS,
+    };
+    // SAFETY: `cmsg_buf` is 8-byte aligned and large enough for `KernelCmsgHdr` + `i32`.
+    unsafe {
+        ptr::write_unaligned(cmsg_buf.0.as_mut_ptr().cast::<KernelCmsgHdr>(), cmsg_hdr);
+        ptr::copy_nonoverlapping(
+            (&raw const raw_fd).cast::<u8>(),
+            cmsg_buf.0.as_mut_ptr().add(hdr_len),
+            size_of::<i32>(),
+        );
+    }
+
+    let mut iov = KernelIoVec {
+        iov_base: data.as_ptr().cast_mut(),
+        iov_len: data.len(),
+    };
+    let msg = KernelMsgHdr {
+        msg_name: ptr::null_mut(),
+        msg_namelen: 0,
+        _pad0: 0,
+        msg_iov: &raw mut iov,
+        msg_iovlen: 1,
+        msg_control: cmsg_buf.0.as_mut_ptr(),
+        msg_controllen: cmsg_space,
+        msg_flags: 0,
+        _pad1: 0,
+    };
+
+    loop {
+        // SAFETY: `msg`, `iov`, `data`, and `cmsg_buf` stay valid for the duration of `sendmsg`.
+        let ret = unsafe {
+            syscall6(
+                SYS_SENDMSG,
+                sock_arg,
+                (&raw const msg).addr(),
+                MSG_NOSIGNAL,
+                0,
+                0,
+                0,
+            )
+        };
+        if ret < 0 {
+            let err = errno_from_ret(ret);
+            if err == EINTR {
+                continue;
+            }
+            return Err(io::Error::from_raw_os_error(err));
+        }
+        return usize::try_from(ret).map_err(|_| io::Error::from_raw_os_error(22));
+    }
+}
+
+pub fn recv_with_fd_native(
+    sock: BorrowedFd<'_>,
+    buf: &mut [u8],
+) -> io::Result<(usize, Option<OwnedFd>)> {
+    let sock_arg = fd_to_arg(sock.as_raw_fd()).map_err(io::Error::from_raw_os_error)?;
+    let mut cmsg_buf = CmsgBuf([0_u8; 256]);
+    let mut iov = KernelIoVec {
+        iov_base: buf.as_mut_ptr(),
+        iov_len: buf.len(),
+    };
+    let mut msg = KernelMsgHdr {
+        msg_name: ptr::null_mut(),
+        msg_namelen: 0,
+        _pad0: 0,
+        msg_iov: &raw mut iov,
+        msg_iovlen: 1,
+        msg_control: cmsg_buf.0.as_mut_ptr(),
+        msg_controllen: size_of_val(&cmsg_buf),
+        msg_flags: 0,
+        _pad1: 0,
+    };
+
+    let n = loop {
+        // SAFETY: `msg`, `iov`, `buf`, and `cmsg_buf` are valid writable buffers for `recvmsg`.
+        let ret = unsafe {
+            syscall6(
+                SYS_RECVMSG,
+                sock_arg,
+                (&raw mut msg).addr(),
+                MSG_CMSG_CLOEXEC,
+                0,
+                0,
+                0,
+            )
+        };
+        if ret < 0 {
+            let err = errno_from_ret(ret);
+            if err == EINTR {
+                continue;
+            }
+            return Err(io::Error::from_raw_os_error(err));
+        }
+        break usize::try_from(ret).map_err(|_| io::Error::from_raw_os_error(22))?;
+    };
+
+    let ctrl_len = msg.msg_controllen.min(size_of_val(&cmsg_buf));
+    let hdr_size = size_of::<KernelCmsgHdr>();
+    let hdr_aligned = cmsg_align(hdr_size);
+    let mut offset = 0_usize;
+    let mut received_fd: Option<OwnedFd> = None;
+
+    while offset + hdr_size <= ctrl_len {
+        // SAFETY: `offset + hdr_size <= ctrl_len <= 256` and `offset` is 8-byte aligned.
+        let hdr =
+            unsafe { ptr::read_unaligned(cmsg_buf.0.as_ptr().add(offset).cast::<KernelCmsgHdr>()) };
+        if hdr.len < hdr_size || offset.saturating_add(hdr.len) > ctrl_len {
+            break;
+        }
+        if hdr.level == i32::try_from(SOL_SOCKET).unwrap_or(1) && hdr.ty == SCM_RIGHTS {
+            let data_start = offset + hdr_aligned;
+            let data_end = offset + hdr.len;
+            let mut pos = data_start;
+            while pos + size_of::<i32>() <= data_end {
+                let mut raw_fd = -1_i32;
+                // SAFETY: `pos + 4 <= data_end <= ctrl_len <= 256`.
+                unsafe {
+                    ptr::copy_nonoverlapping(
+                        cmsg_buf.0.as_ptr().add(pos),
+                        (&raw mut raw_fd).cast::<u8>(),
+                        size_of::<i32>(),
+                    );
+                }
+                if raw_fd >= 0 {
+                    if received_fd.is_none() {
+                        // SAFETY: Kernel transferred ownership of this fresh FD via `SCM_RIGHTS`.
+                        received_fd = Some(unsafe { OwnedFd::from_raw_fd(raw_fd) });
+                    } else {
+                        sys_close(raw_fd);
+                    }
+                }
+                pos += size_of::<i32>();
+            }
+        }
+        let step = cmsg_align(hdr.len);
+        if step == 0 {
+            break;
+        }
+        offset = offset.saturating_add(step);
+    }
+
+    Ok((n, received_fd))
+}
+
+pub fn clear_cloexec_native(fd: BorrowedFd<'_>) -> io::Result<()> {
+    let fd_arg = fd_to_arg(fd.as_raw_fd()).map_err(io::Error::from_raw_os_error)?;
+    // SAFETY: `F_GETFD` queries descriptor flags on a live `BorrowedFd`.
+    let flags = unsafe { syscall6(SYS_FCNTL, fd_arg, F_GETFD, 0, 0, 0, 0) };
+    if flags < 0 {
+        return Err(io::Error::from_raw_os_error(errno_from_ret(flags)));
+    }
+    let updated = usize::try_from(flags).unwrap_or(0) & !FD_CLOEXEC;
+    // SAFETY: `F_SETFD` updates descriptor flags on a live `BorrowedFd`.
+    let ret = unsafe { syscall6(SYS_FCNTL, fd_arg, F_SETFD, updated, 0, 0, 0) };
+    if ret < 0 {
+        return Err(io::Error::from_raw_os_error(errno_from_ret(ret)));
+    }
+    Ok(())
 }
 
 pub struct RawBinderClient {
@@ -786,6 +1156,278 @@ impl RawBinderClient {
         )?;
         let res = self.check_no_exception(&reply);
         self.defer_or_free_buffer(reply.data_buffer);
+        // AOSP Android 17 rejects One UI's two trailing caller metadata fields with
+        // RemoteException(-2) ("Parcel data not fully consumed"); auto-fallback to AOSP layout.
+        if matches!(res, Err(BinderError::RemoteException(-2))) {
+            let aosp_parcel = build_set_primary_clip_parcel_aosp(text, package, user_id)
+                .map_err(BinderError::Protocol)?;
+            let aosp_reply = self.transact_raw(
+                clipboard,
+                CLIPBOARD_SET_PRIMARY_CLIP_TX,
+                TF_ACCEPT_FDS,
+                &aosp_parcel,
+            )?;
+            let aosp_res = self.check_no_exception(&aosp_reply);
+            self.defer_or_free_buffer(aosp_reply.data_buffer);
+            return aosp_res;
+        }
+        res
+    }
+
+    fn transact_decode<T, F>(
+        &self,
+        handle: ServiceHandle,
+        service: &'static str,
+        method: &'static str,
+        code: u32,
+        parcel: &ParcelBuf,
+        decode: F,
+    ) -> Result<T, BinderError>
+    where
+        F: FnOnce(&[u8]) -> Result<T, &'static str>,
+    {
+        let reply = self.transact_raw(handle, code, 0, parcel)?;
+        let res = self
+            .mmap_slice(reply.data_buffer, reply.data_size)
+            .and_then(|slice| crate::decode_aidl_reply(slice, service, method, decode));
+        self.defer_or_free_buffer(reply.data_buffer);
+        res
+    }
+
+    pub fn audio_get_stream_volume(
+        &self,
+        audio: ServiceHandle,
+        stream: i32,
+    ) -> Result<i32, BinderError> {
+        let parcel = build_audio_stream_query_parcel(stream).map_err(BinderError::Protocol)?;
+        self.transact_decode(
+            audio,
+            "audio",
+            "getStreamVolume",
+            AUDIO_GET_STREAM_VOLUME_TX,
+            &parcel,
+            decode_i32_reply,
+        )
+    }
+
+    pub fn audio_get_stream_min_volume(
+        &self,
+        audio: ServiceHandle,
+        stream: i32,
+    ) -> Result<i32, BinderError> {
+        let parcel = build_audio_stream_query_parcel(stream).map_err(BinderError::Protocol)?;
+        self.transact_decode(
+            audio,
+            "audio",
+            "getStreamMinVolume",
+            AUDIO_GET_STREAM_MIN_VOLUME_TX,
+            &parcel,
+            decode_i32_reply,
+        )
+    }
+
+    pub fn audio_get_stream_max_volume(
+        &self,
+        audio: ServiceHandle,
+        stream: i32,
+    ) -> Result<i32, BinderError> {
+        let parcel = build_audio_stream_query_parcel(stream).map_err(BinderError::Protocol)?;
+        self.transact_decode(
+            audio,
+            "audio",
+            "getStreamMaxVolume",
+            AUDIO_GET_STREAM_MAX_VOLUME_TX,
+            &parcel,
+            decode_i32_reply,
+        )
+    }
+
+    pub fn audio_is_stream_mute(
+        &self,
+        audio: ServiceHandle,
+        stream: i32,
+    ) -> Result<bool, BinderError> {
+        let parcel = build_audio_stream_query_parcel(stream).map_err(BinderError::Protocol)?;
+        self.transact_decode(
+            audio,
+            "audio",
+            "isStreamMute",
+            AUDIO_IS_STREAM_MUTE_TX,
+            &parcel,
+            decode_bool_reply,
+        )
+    }
+
+    pub fn audio_get_ringer_mode(&self, audio: ServiceHandle) -> Result<i32, BinderError> {
+        let parcel = build_audio_empty_parcel().map_err(BinderError::Protocol)?;
+        self.transact_decode(
+            audio,
+            "audio",
+            "getRingerModeExternal",
+            AUDIO_GET_RINGER_MODE_EXTERNAL_TX,
+            &parcel,
+            decode_i32_reply,
+        )
+    }
+
+    pub fn audio_set_stream_volume(
+        &self,
+        audio: ServiceHandle,
+        stream: i32,
+        index: i32,
+        flags: i32,
+        package: &str,
+    ) -> Result<(), BinderError> {
+        let parcel = build_audio_set_stream_volume_parcel(stream, index, flags, package)
+            .map_err(BinderError::Protocol)?;
+        let reply = self.transact_raw(audio, AUDIO_SET_STREAM_VOLUME_TX, 0, &parcel)?;
+        let res = self.check_no_exception(&reply);
+        self.defer_or_free_buffer(reply.data_buffer);
+        res
+    }
+
+    pub fn display_get_ids(
+        &self,
+        display: ServiceHandle,
+        include_disabled: bool,
+    ) -> Result<Vec<i32>, BinderError> {
+        let parcel =
+            build_display_get_ids_parcel(include_disabled).map_err(BinderError::Protocol)?;
+        self.transact_decode(
+            display,
+            "display",
+            "getDisplayIds",
+            DISPLAY_GET_DISPLAY_IDS_TX,
+            &parcel,
+            decode_i32_array_reply,
+        )
+    }
+
+    pub fn display_get_stable_size(
+        &self,
+        display: ServiceHandle,
+    ) -> Result<Option<(i32, i32)>, BinderError> {
+        let parcel = build_display_get_stable_size_parcel().map_err(BinderError::Protocol)?;
+        self.transact_decode(
+            display,
+            "display",
+            "getStableDisplaySize",
+            DISPLAY_GET_STABLE_DISPLAY_SIZE_TX,
+            &parcel,
+            decode_point_reply,
+        )
+    }
+
+    pub fn display_get_brightness(
+        &self,
+        display: ServiceHandle,
+        display_id: i32,
+    ) -> Result<f32, BinderError> {
+        let parcel = build_display_id_parcel(display_id).map_err(BinderError::Protocol)?;
+        self.transact_decode(
+            display,
+            "display",
+            "getBrightness",
+            DISPLAY_GET_BRIGHTNESS_TX,
+            &parcel,
+            decode_f32_reply,
+        )
+    }
+
+    pub fn display_set_brightness(
+        &self,
+        display: ServiceHandle,
+        display_id: i32,
+        brightness: f32,
+    ) -> Result<(), BinderError> {
+        let parcel = build_display_set_brightness_parcel(display_id, brightness)
+            .map_err(BinderError::Protocol)?;
+        let reply = self.transact_raw(display, DISPLAY_SET_BRIGHTNESS_TX, 0, &parcel)?;
+        let res = self.check_no_exception(&reply);
+        self.defer_or_free_buffer(reply.data_buffer);
+        res
+    }
+
+    pub fn vibrator_get_ids(&self, vibrator: ServiceHandle) -> Result<Vec<i32>, BinderError> {
+        let parcel = build_vibrator_empty_parcel().map_err(BinderError::Protocol)?;
+        self.transact_decode(
+            vibrator,
+            "vibrator_manager",
+            "getVibratorIds",
+            VIBRATOR_GET_IDS_TX,
+            &parcel,
+            decode_i32_array_reply,
+        )
+    }
+
+    pub fn vibrator_get_capabilities(&self, vibrator: ServiceHandle) -> Result<i32, BinderError> {
+        let parcel = build_vibrator_empty_parcel().map_err(BinderError::Protocol)?;
+        self.transact_decode(
+            vibrator,
+            "vibrator_manager",
+            "getCapabilities",
+            VIBRATOR_GET_CAPABILITIES_TX,
+            &parcel,
+            decode_i32_reply,
+        )
+    }
+
+    pub fn vibrator_is_vibrating(
+        &self,
+        vibrator: ServiceHandle,
+        vibrator_id: i32,
+    ) -> Result<bool, BinderError> {
+        let parcel =
+            build_vibrator_is_vibrating_parcel(vibrator_id).map_err(BinderError::Protocol)?;
+        self.transact_decode(
+            vibrator,
+            "vibrator_manager",
+            "isVibrating",
+            VIBRATOR_IS_VIBRATING_TX,
+            &parcel,
+            decode_bool_reply,
+        )
+    }
+
+    pub fn vibrator_vibrate_oneshot(
+        &self,
+        vibrator: ServiceHandle,
+        duration_ms: i32,
+        amplitude: Option<u8>,
+        force: bool,
+        package: &str,
+        token: u64,
+    ) -> Result<(), BinderError> {
+        let uid = sys_getuid();
+        let parcel = build_vibrator_vibrate_oneshot_parcel(
+            uid,
+            0,
+            package,
+            duration_ms,
+            amplitude,
+            force,
+            "termux-vibrate",
+            token,
+        )
+        .map_err(BinderError::Protocol)?;
+        let reply = self.transact_raw(vibrator, VIBRATOR_VIBRATE_TX, TF_ACCEPT_FDS, &parcel)?;
+        let res = self.check_no_exception(&reply);
+        self.defer_or_free_buffer(reply.data_buffer);
+        res
+    }
+
+    pub fn vibrator_cancel(
+        &self,
+        vibrator: ServiceHandle,
+        usage_filter: i32,
+        token: u64,
+    ) -> Result<(), BinderError> {
+        let parcel =
+            build_vibrator_cancel_parcel(usage_filter, token).map_err(BinderError::Protocol)?;
+        let reply =
+            self.transact_raw(vibrator, VIBRATOR_CANCEL_VIBRATE_TX, TF_ACCEPT_FDS, &parcel)?;
+        let res = self.check_no_exception(&reply);
+        self.defer_or_free_buffer(reply.data_buffer);
         res
     }
 
@@ -909,6 +1551,9 @@ struct CachedSession {
     activity: Option<ServiceHandle>,
     clipboard: Option<ServiceHandle>,
     power: Option<ServiceHandle>,
+    audio: Option<ServiceHandle>,
+    display: Option<ServiceHandle>,
+    vibrator_manager: Option<ServiceHandle>,
 }
 
 impl CachedSession {
@@ -918,6 +1563,9 @@ impl CachedSession {
             activity: None,
             clipboard: None,
             power: None,
+            audio: None,
+            display: None,
+            vibrator_manager: None,
         })
     }
 
@@ -947,6 +1595,33 @@ impl CachedSession {
         self.power = Some(h);
         Ok(h)
     }
+
+    fn audio(&mut self) -> Result<ServiceHandle, BinderError> {
+        if let Some(h) = self.audio {
+            return Ok(h);
+        }
+        let h = self.client.check_service("audio")?;
+        self.audio = Some(h);
+        Ok(h)
+    }
+
+    fn display(&mut self) -> Result<ServiceHandle, BinderError> {
+        if let Some(h) = self.display {
+            return Ok(h);
+        }
+        let h = self.client.check_service("display")?;
+        self.display = Some(h);
+        Ok(h)
+    }
+
+    fn vibrator_manager(&mut self) -> Result<ServiceHandle, BinderError> {
+        if let Some(h) = self.vibrator_manager {
+            return Ok(h);
+        }
+        let h = self.client.check_service("vibrator_manager")?;
+        self.vibrator_manager = Some(h);
+        Ok(h)
+    }
 }
 
 impl Drop for CachedSession {
@@ -955,6 +1630,9 @@ impl Drop for CachedSession {
             self.activity = None;
             self.clipboard = None;
             self.power = None;
+            self.audio = None;
+            self.display = None;
+            self.vibrator_manager = None;
             return;
         }
         if let Some(h) = self.activity.take() {
@@ -964,6 +1642,15 @@ impl Drop for CachedSession {
             self.client.release_handle(h);
         }
         if let Some(h) = self.power.take() {
+            self.client.release_handle(h);
+        }
+        if let Some(h) = self.audio.take() {
+            self.client.release_handle(h);
+        }
+        if let Some(h) = self.display.take() {
+            self.client.release_handle(h);
+        }
+        if let Some(h) = self.vibrator_manager.take() {
             self.client.release_handle(h);
         }
     }
@@ -1015,14 +1702,18 @@ fn wake_lock_token() -> u64 {
     u64::try_from((&raw const WAKE_LOCK_TOKEN_ANCHOR).addr()).unwrap_or(1)
 }
 
-pub fn shell_activity_aarch64(args: &[&str]) -> Result<(), BinderError> {
+fn vibrator_token() -> u64 {
+    u64::try_from((&raw const VIBRATOR_TOKEN_ANCHOR).addr()).unwrap_or(2)
+}
+
+pub fn shell_activity_native(args: &[&str]) -> Result<(), BinderError> {
     with_session(|session| {
         let handle = session.activity()?;
         session.client.shell_command_strs(handle, args)
     })
 }
 
-pub fn clipboard_get_aarch64(package: &str, user_id: i32) -> Result<Option<String>, BinderError> {
+pub fn clipboard_get_native(package: &str, user_id: i32) -> Result<Option<String>, BinderError> {
     with_session(|session| {
         let handle = session.clipboard()?;
         session
@@ -1031,7 +1722,7 @@ pub fn clipboard_get_aarch64(package: &str, user_id: i32) -> Result<Option<Strin
     })
 }
 
-pub fn clipboard_set_aarch64(text: &str, package: &str, user_id: i32) -> Result<(), BinderError> {
+pub fn clipboard_set_native(text: &str, package: &str, user_id: i32) -> Result<(), BinderError> {
     with_session(|session| {
         let handle = session.clipboard()?;
         session
@@ -1040,7 +1731,7 @@ pub fn clipboard_set_aarch64(text: &str, package: &str, user_id: i32) -> Result<
     })
 }
 
-pub fn wake_lock_acquire_aarch64(tag: &str, package: &str) -> Result<(), BinderError> {
+pub fn wake_lock_acquire_native(tag: &str, package: &str) -> Result<(), BinderError> {
     let token = wake_lock_token();
     with_session(|session| {
         let handle = session.power()?;
@@ -1050,10 +1741,176 @@ pub fn wake_lock_acquire_aarch64(tag: &str, package: &str) -> Result<(), BinderE
     })
 }
 
-pub fn wake_lock_release_aarch64() -> Result<(), BinderError> {
+pub fn wake_lock_release_native() -> Result<(), BinderError> {
     let token = wake_lock_token();
     with_session(|session| {
         let handle = session.power()?;
         session.client.release_wake_lock(handle, token)
     })
+}
+
+pub fn audio_get_stream_volume_native(stream: i32) -> Result<i32, BinderError> {
+    with_session(|session| {
+        let handle = session.audio()?;
+        session.client.audio_get_stream_volume(handle, stream)
+    })
+}
+
+pub fn audio_get_stream_min_volume_native(stream: i32) -> Result<i32, BinderError> {
+    with_session(|session| {
+        let handle = session.audio()?;
+        session.client.audio_get_stream_min_volume(handle, stream)
+    })
+}
+
+pub fn audio_get_stream_max_volume_native(stream: i32) -> Result<i32, BinderError> {
+    with_session(|session| {
+        let handle = session.audio()?;
+        session.client.audio_get_stream_max_volume(handle, stream)
+    })
+}
+
+pub fn audio_is_stream_mute_native(stream: i32) -> Result<bool, BinderError> {
+    with_session(|session| {
+        let handle = session.audio()?;
+        session.client.audio_is_stream_mute(handle, stream)
+    })
+}
+
+pub fn audio_get_ringer_mode_native() -> Result<i32, BinderError> {
+    with_session(|session| {
+        let handle = session.audio()?;
+        session.client.audio_get_ringer_mode(handle)
+    })
+}
+
+pub fn audio_set_stream_volume_native(
+    stream: i32,
+    index: i32,
+    flags: i32,
+    package: &str,
+) -> Result<(), BinderError> {
+    with_session(|session| {
+        let handle = session.audio()?;
+        session
+            .client
+            .audio_set_stream_volume(handle, stream, index, flags, package)
+    })
+}
+
+pub fn display_get_ids_native(include_disabled: bool) -> Result<Vec<i32>, BinderError> {
+    with_session(|session| {
+        let handle = session.display()?;
+        session.client.display_get_ids(handle, include_disabled)
+    })
+}
+
+pub fn display_get_stable_size_native() -> Result<Option<(i32, i32)>, BinderError> {
+    with_session(|session| {
+        let handle = session.display()?;
+        session.client.display_get_stable_size(handle)
+    })
+}
+
+pub fn display_get_brightness_native(display_id: i32) -> Result<f32, BinderError> {
+    with_session(|session| {
+        let handle = session.display()?;
+        session.client.display_get_brightness(handle, display_id)
+    })
+}
+
+pub fn display_set_brightness_native(display_id: i32, brightness: f32) -> Result<(), BinderError> {
+    with_session(|session| {
+        let handle = session.display()?;
+        session
+            .client
+            .display_set_brightness(handle, display_id, brightness)
+    })
+}
+
+pub fn vibrator_get_ids_native() -> Result<Vec<i32>, BinderError> {
+    with_session(|session| {
+        let handle = session.vibrator_manager()?;
+        session.client.vibrator_get_ids(handle)
+    })
+}
+
+pub fn vibrator_get_capabilities_native() -> Result<i32, BinderError> {
+    with_session(|session| {
+        let handle = session.vibrator_manager()?;
+        session.client.vibrator_get_capabilities(handle)
+    })
+}
+
+pub fn vibrator_is_vibrating_native(vibrator_id: i32) -> Result<bool, BinderError> {
+    with_session(|session| {
+        let handle = session.vibrator_manager()?;
+        session.client.vibrator_is_vibrating(handle, vibrator_id)
+    })
+}
+
+pub fn vibrator_vibrate_oneshot_native(
+    duration_ms: i32,
+    amplitude: Option<u8>,
+    force: bool,
+    package: &str,
+) -> Result<(), BinderError> {
+    let token = vibrator_token();
+    with_session(|session| {
+        let handle = session.vibrator_manager()?;
+        session.client.vibrator_vibrate_oneshot(
+            handle,
+            duration_ms,
+            amplitude,
+            force,
+            package,
+            token,
+        )
+    })
+}
+
+pub fn vibrator_cancel_native(usage_filter: i32) -> Result<(), BinderError> {
+    let token = vibrator_token();
+    with_session(|session| {
+        let handle = session.vibrator_manager()?;
+        session.client.vibrator_cancel(handle, usage_filter, token)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        O_CLOEXEC, O_NONBLOCK, O_RDWR, fill_random_native, sys_close, sys_getpid, sys_getuid,
+        sys_openat, sys_pipe2, sys_read,
+    };
+
+    #[test]
+    fn raw_getpid_and_getuid_return_valid_ids() {
+        let expected = i32::try_from(std::process::id()).expect("pid fits i32");
+        assert_eq!(sys_getpid(), expected);
+        assert!(sys_getuid() >= 0);
+    }
+
+    #[test]
+    fn raw_openat_pipe2_read_close_syscalls_work() {
+        let devnull = sys_openat(b"/dev/null\0", O_RDWR | O_CLOEXEC).expect("open /dev/null");
+        assert!(devnull >= 0);
+        let mut scratch = [0_u8; 8];
+        assert_eq!(sys_read(devnull, &mut scratch), Ok(0));
+        sys_close(devnull);
+
+        let fds = sys_pipe2(O_CLOEXEC | O_NONBLOCK).expect("pipe2");
+        assert!(fds[0] >= 0 && fds[1] >= 0);
+        // Empty non-blocking pipe returns EAGAIN (11).
+        assert_eq!(sys_read(fds[0], &mut scratch), Err(11));
+        sys_close(fds[0]);
+        sys_close(fds[1]);
+    }
+
+    #[test]
+    fn raw_getrandom_fills_buffer() {
+        let mut buf = [0_u8; 32];
+        fill_random_native(&mut buf).expect("getrandom");
+        assert!(buf.iter().any(|&b| b != 0));
+    }
 }

@@ -1,21 +1,75 @@
-//! Pure-Rust fast-path IPC transport for Android Termux and `Termux:API`.
+//! Pure-Rust fast-path IPC transport for Android `TermuxRS` (`dev.cloudish.termuxrs`) and
+//! legacy `Termux:API`.
 //!
-//! Uses a 3-tier fail-closed hierarchy:
-//! 1. Direct `/dev/binder` (`SHELL_COMMAND_TRANSACTION` via `termux-binder`) + zero-thread
-//!    non-blocking abstract Unix sockets (`ppoll(2)`).
-//! 2. `/system/bin/cmd` + kernel-blocking abstract Unix sockets.
-//! 3. Caller fallback to stock `/data/data/com.termux/files/usr/bin/termux-*`.
+//! Uses a fail-closed hierarchy:
+//! 1. Direct `/dev/binder` AIDL fast paths (`IClipboard`, `IPowerManager`, `IAudioService`,
+//!    `IVibratorManagerService`, `IDisplayManager`).
+//! 2. Freezer-resistant private `0600` Unix socket bridge (`$PREFIX/var/run/termuxrs-bridge.sock`,
+//!    `SO_PEERCRED`, 4-byte-LE versioned framing, `SCM_RIGHTS`, `ppoll(2)` + `IActivityManager`
+//!    wake-up for `dev.cloudish.termuxrs`).
+//! 3. Legacy `Termux:API` abstract Unix socket + `/dev/binder` / `/system/bin/cmd` fallback when
+//!    explicitly running in the legacy `com.termux` profile.
+
+pub mod bridge;
 
 use std::env;
 use std::error::Error;
 use std::fmt;
 use std::time::Duration;
 
+pub use bridge::{
+    BRIDGE_HEADER_LEN, BRIDGE_MAGIC, BRIDGE_PROTO_VERSION, BRIDGE_SOCKET_REL_PATH, BridgeEndpoint,
+    BridgeExtraValue, BridgeFrame, BridgeFrameKind, BridgeRequest, BridgeResponse,
+    DEFAULT_BRIDGE_TIMEOUT, FLAG_HAS_FD, MAX_BRIDGE_FRAME_BYTES, MAX_UNIX_SOCKET_PATH_BYTES,
+    PeerPolicy, SHIZUKU_SHELL_UID, TERMUXRS_BRIDGE_WAKE_ACTION, TERMUXRS_PACKAGE, TERMUXRS_SERVICE,
+    build_bridge_wake_args, resolve_bridge_endpoint, resolve_process_bridge_endpoint,
+};
+
 pub const ANDROID_CMD_BIN: &str = "/system/bin/cmd";
 pub const TERMUX_API_RECEIVER: &str = "com.termux.api/.TermuxApiReceiver";
 pub const TERMUX_SERVICE: &str = "com.termux/com.termux.app.TermuxService";
-pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
+pub const DEFAULT_TIMEOUT: Duration = DEFAULT_BRIDGE_TIMEOUT;
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+
+/// Active runtime profile controlling bridge vs legacy `com.termux.api` routing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuntimeProfile {
+    /// `TermuxRS` single-APK profile (`dev.cloudish.termuxrs`) using `termuxrs-bridge.sock`.
+    TermuxRs,
+    /// Legacy upstream `com.termux` + `com.termux.api` split-APK profile.
+    LegacyTermux,
+}
+
+/// Resolves the active [`RuntimeProfile`] from explicit package/prefix/bridge environment markers.
+///
+/// Defaults to [`RuntimeProfile::TermuxRs`] unless legacy `com.termux` is explicitly configured
+/// without `TERMUXRS_BRIDGE_SOCK`.
+#[must_use]
+pub fn resolve_runtime_profile() -> RuntimeProfile {
+    if env::var("TERMUXRS_BRIDGE_SOCK").is_ok_and(|v| !v.is_empty()) {
+        return RuntimeProfile::TermuxRs;
+    }
+    for var in ["TERMUX_API_RS_PACKAGE", "TERMUX_APP__PACKAGE_NAME"] {
+        if let Ok(pkg) = env::var(var)
+            && !pkg.is_empty()
+        {
+            return if pkg == "com.termux" || pkg == "com.termux.api" {
+                RuntimeProfile::LegacyTermux
+            } else {
+                RuntimeProfile::TermuxRs
+            };
+        }
+    }
+    if let Ok(prefix) = env::var("PREFIX") {
+        if prefix.contains(TERMUXRS_PACKAGE) {
+            return RuntimeProfile::TermuxRs;
+        }
+        if prefix.contains("/com.termux/") {
+            return RuntimeProfile::LegacyTermux;
+        }
+    }
+    RuntimeProfile::TermuxRs
+}
 
 #[derive(Debug)]
 pub enum IpcError {
@@ -57,11 +111,13 @@ impl From<std::io::Error> for IpcError {
     }
 }
 
-/// Request descriptor for a `com.termux.api/.TermuxApiReceiver` broadcast.
+/// Request descriptor for a `TermuxRS` bridge or legacy `Termux:API` invocation.
 #[derive(Debug, Clone)]
 pub struct ApiRequest {
     pub method: String,
+    pub action: Option<String>,
     pub extras: Vec<String>,
+    pub typed_extras: Vec<(String, BridgeExtraValue)>,
     pub stdin_payload: Option<Vec<u8>>,
     pub timeout: Duration,
     pub max_output_bytes: usize,
@@ -74,7 +130,9 @@ impl ApiRequest {
     pub fn new(method: impl Into<String>) -> Self {
         Self {
             method: method.into(),
+            action: None,
             extras: Vec::new(),
+            typed_extras: Vec::new(),
             stdin_payload: None,
             timeout: DEFAULT_TIMEOUT,
             max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
@@ -84,10 +142,20 @@ impl ApiRequest {
     }
 
     #[must_use]
+    pub fn action(mut self, action: &str) -> Self {
+        self.action = Some(action.to_owned());
+        self.extras.push("-a".to_owned());
+        self.extras.push(action.to_owned());
+        self
+    }
+
+    #[must_use]
     pub fn extra_str(mut self, key: &str, value: &str) -> Self {
         self.extras.push("--es".to_owned());
         self.extras.push(key.to_owned());
         self.extras.push(value.to_owned());
+        self.typed_extras
+            .push((key.to_owned(), BridgeExtraValue::String(value.to_owned())));
         self
     }
 
@@ -97,6 +165,8 @@ impl ApiRequest {
         self.extras.push(key.to_owned());
         self.extras
             .push(if value { "true" } else { "false" }.to_owned());
+        self.typed_extras
+            .push((key.to_owned(), BridgeExtraValue::Bool(value)));
         self
     }
 
@@ -105,6 +175,19 @@ impl ApiRequest {
         self.extras.push("--ei".to_owned());
         self.extras.push(key.to_owned());
         self.extras.push(value.to_string());
+        let typed =
+            i32::try_from(value).map_or(BridgeExtraValue::Int64(value), BridgeExtraValue::Int32);
+        self.typed_extras.push((key.to_owned(), typed));
+        self
+    }
+
+    #[must_use]
+    pub fn extra_long(mut self, key: &str, value: i64) -> Self {
+        self.extras.push("--el".to_owned());
+        self.extras.push(key.to_owned());
+        self.extras.push(value.to_string());
+        self.typed_extras
+            .push((key.to_owned(), BridgeExtraValue::Int64(value)));
         self
     }
 
@@ -113,7 +196,66 @@ impl ApiRequest {
         self.extras.push("--ef".to_owned());
         self.extras.push(key.to_owned());
         self.extras.push(value.to_string());
+        #[allow(clippy::cast_possible_truncation)]
+        self.typed_extras
+            .push((key.to_owned(), BridgeExtraValue::Float32(value as f32)));
         self
+    }
+
+    #[must_use]
+    pub fn extra_str_array(mut self, key: &str, values: &[String]) -> Self {
+        let escaped: Vec<String> = values.iter().map(|s| s.replace(',', "\\,")).collect();
+        self.extras.push("--esa".to_owned());
+        self.extras.push(key.to_owned());
+        self.extras.push(escaped.join(","));
+        self.typed_extras.push((
+            key.to_owned(),
+            BridgeExtraValue::StringArray(values.to_vec()),
+        ));
+        self
+    }
+
+    #[must_use]
+    pub fn extra_int_array(mut self, key: &str, values: &[i32]) -> Self {
+        let csv: Vec<String> = values.iter().map(i32::to_string).collect();
+        self.extras.push("--eia".to_owned());
+        self.extras.push(key.to_owned());
+        self.extras.push(csv.join(","));
+        self.typed_extras.push((
+            key.to_owned(),
+            BridgeExtraValue::Int32Array(values.to_vec()),
+        ));
+        self
+    }
+
+    #[must_use]
+    pub fn extra_long_array(mut self, key: &str, values: &[i64]) -> Self {
+        let mut csv = String::with_capacity(values.len().saturating_mul(6));
+        for (idx, val) in values.iter().enumerate() {
+            if idx > 0 {
+                csv.push(',');
+            }
+            csv.push_str(&val.to_string());
+        }
+        self.extras.push("--ela".to_owned());
+        self.extras.push(key.to_owned());
+        self.extras.push(csv);
+        self.typed_extras.push((
+            key.to_owned(),
+            BridgeExtraValue::Int64Array(values.to_vec()),
+        ));
+        self
+    }
+
+    /// Converts this [`ApiRequest`] into a typed binary [`BridgeRequest`].
+    #[must_use]
+    pub fn to_bridge_request(&self) -> BridgeRequest {
+        BridgeRequest {
+            method: self.method.clone(),
+            action: self.action.clone(),
+            extras: self.typed_extras.clone(),
+            stdin_payload: self.stdin_payload.clone().unwrap_or_default(),
+        }
     }
 
     #[must_use]
@@ -133,6 +275,58 @@ impl ApiRequest {
     pub fn wait_for_cmd_exit(mut self, wait: bool) -> Self {
         self.wait_for_cmd_exit = wait;
         self
+    }
+}
+
+/// Result of classifying a direct `IClipboard::getPrimaryClip` `/dev/binder` call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DirectClipboardDecision {
+    /// Non-null `ClipData` decoded (including an explicit empty string `""`).
+    /// Android's `ClipboardService` only returns a non-null `ClipData` parcel when
+    /// clipboard read access was granted, so the fast path is provably safe.
+    Allowed(Vec<u8>),
+    /// `getPrimaryClip` returned `NoException` with a null `ClipData` (`Ok(None)`).
+    /// On Android 10-17 this reply (`00 00 00 00 00 00 00 00`) is wire-identical
+    /// between a genuinely cleared clipboard and a silent background access denial
+    /// (`ClipboardService: Denying clipboard access ... not in focus`).
+    /// Fail closed to `TermuxApiReceiver` so background reads never silently drop data.
+    AmbiguousNullFallback,
+    /// Direct `/dev/binder` returned an error (unsupported target, remote exception,
+    /// rich non-plain clip, etc.); fail closed to `TermuxApiReceiver`.
+    ErrorFallback,
+}
+
+/// Applies the fail-closed Background-`IClipboard`-Guard to a direct Binder clipboard read.
+#[must_use]
+pub fn classify_direct_clipboard_get<E>(res: Result<Option<String>, E>) -> DirectClipboardDecision {
+    match res {
+        Ok(Some(text)) => DirectClipboardDecision::Allowed(text.into_bytes()),
+        Ok(None) => DirectClipboardDecision::AmbiguousNullFallback,
+        Err(_) => DirectClipboardDecision::ErrorFallback,
+    }
+}
+
+/// Extracts the effective UID (`euid`, second field on the `Uid:` line) from `/proc/self/status`.
+#[must_use]
+pub fn parse_euid_from_proc_status(status: &str) -> Option<u32> {
+    let line = status.lines().find(|l| l.starts_with("Uid:"))?;
+    let euid_str = line.split_whitespace().nth(2)?;
+    euid_str.parse::<u32>().ok()
+}
+
+/// Resolves the Android calling package matching the current UID and runtime profile:
+/// `"com.android.shell"` when running under `adb shell` / Shizuku (`euid == 2000`),
+/// `"dev.cloudish.termuxrs"` under the `TermuxRS` profile, or `"com.termux"` in legacy mode.
+#[must_use]
+pub fn resolve_calling_package() -> &'static str {
+    if let Ok(status) = std::fs::read_to_string("/proc/self/status")
+        && parse_euid_from_proc_status(&status) == Some(SHIZUKU_SHELL_UID)
+    {
+        return "com.android.shell";
+    }
+    match resolve_runtime_profile() {
+        RuntimeProfile::TermuxRs => TERMUXRS_PACKAGE,
+        RuntimeProfile::LegacyTermux => "com.termux",
     }
 }
 
@@ -179,6 +373,31 @@ pub fn build_broadcast_args(req: &ApiRequest, in_sock: &str, out_sock: &str) -> 
     ];
     args.extend(req.extras.iter().cloned());
     args
+}
+
+/// Builds `/system/bin/cmd` argv for starting the profile-appropriate foreground/background
+/// service (`dev.cloudish.termuxrs/.service.TermuxRsService` in `TermuxRS` profile, or legacy
+/// `com.termux/com.termux.app.TermuxService`).
+#[must_use]
+pub fn build_service_args_for_profile(
+    profile: RuntimeProfile,
+    subcommand: &str,
+    action: &str,
+    user_id: &str,
+) -> Vec<String> {
+    let service = match profile {
+        RuntimeProfile::TermuxRs => TERMUXRS_SERVICE,
+        RuntimeProfile::LegacyTermux => TERMUX_SERVICE,
+    };
+    vec![
+        "activity".to_owned(),
+        subcommand.to_owned(),
+        "--user".to_owned(),
+        user_id.to_owned(),
+        "-a".to_owned(),
+        action.to_owned(),
+        service.to_owned(),
+    ]
 }
 
 /// Builds `/system/bin/cmd` argv for starting `TermuxService` with an action.
@@ -288,15 +507,64 @@ pub fn build_view_args(
     Ok(args)
 }
 
+/// Target brightness value for `termux-brightness`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrightnessTarget {
+    Level(u8),
+    Auto,
+}
+
+/// Canonical Termux audio stream names and their Android `AudioManager.STREAM_*` IDs.
+pub const AUDIO_STREAMS: &[(&str, i32)] = &[
+    ("alarm", 4),
+    ("call", 0),
+    ("notification", 5),
+    ("ring", 2),
+    ("system", 1),
+    ("music", 3),
+];
+
+/// Resolves a Termux `termux-volume` stream name to its Android `AudioManager.STREAM_*` ID.
+#[must_use]
+pub fn parse_audio_stream(name: &str) -> Option<i32> {
+    match name.to_ascii_lowercase().as_str() {
+        "call" => Some(0),
+        "system" => Some(1),
+        "ring" => Some(2),
+        "music" => Some(3),
+        "alarm" => Some(4),
+        "notification" => Some(5),
+        _ => None,
+    }
+}
+
+/// Formats audio stream volume snapshots matching upstream `termux-volume` JSON output.
+#[must_use]
+pub fn format_volume_json(entries: &[(&str, i32, i32)]) -> Vec<u8> {
+    use std::fmt::Write as _;
+    let mut out = String::from("[\n");
+    for (idx, &(stream, volume, max_volume)) in entries.iter().enumerate() {
+        let comma = if idx + 1 < entries.len() { "," } else { "" };
+        let _ = writeln!(
+            out,
+            "  {{\n    \"stream\": \"{stream}\",\n    \"volume\": {volume},\n    \"max_volume\": {max_volume}\n  }}{comma}"
+        );
+    }
+    out.push_str("]\n");
+    out.into_bytes()
+}
+
 #[cfg(any(
     target_os = "android",
     all(target_os = "linux", target_arch = "aarch64")
 ))]
 mod android {
     use super::{
-        ANDROID_CMD_BIN, ApiRequest, IpcError, build_broadcast_args, build_service_args,
-        build_service_args_with_subcommand, build_view_args, resolve_user_id,
-        validate_view_component, view_component_flag,
+        ANDROID_CMD_BIN, AUDIO_STREAMS, ApiRequest, BrightnessTarget, DirectClipboardDecision,
+        IpcError, RuntimeProfile, build_broadcast_args, build_view_args,
+        classify_direct_clipboard_get, format_volume_json, parse_audio_stream,
+        resolve_calling_package, resolve_runtime_profile, resolve_user_id, validate_view_component,
+        view_component_flag,
     };
     use std::env;
     use std::fmt::Write as _;
@@ -408,9 +676,10 @@ mod android {
 
     fn classify_binder_err<T>(err: BinderError) -> BinderAttempt<T> {
         match err {
-            BinderError::Unsupported | BinderError::Unavailable(_) | BinderError::Protocol(_) => {
-                BinderAttempt::FallbackToCmd
-            }
+            BinderError::Unsupported
+            | BinderError::Unavailable(_)
+            | BinderError::Protocol(_)
+            | BinderError::OemDrift { .. } => BinderAttempt::FallbackToCmd,
             BinderError::CommandFailed(msg) => {
                 BinderAttempt::Done(Err(IpcError::CommandFailed(msg)))
             }
@@ -1037,6 +1306,14 @@ mod android {
     }
 
     pub fn invoke_api(req: &ApiRequest) -> Result<Vec<u8>, IpcError> {
+        if resolve_runtime_profile() == RuntimeProfile::TermuxRs {
+            let bridge_req = req.to_bridge_request();
+            let resp = crate::bridge::invoke_bridge(&bridge_req, req.timeout)?;
+            if let Some(err) = resp.error {
+                return Err(IpcError::CommandFailed(err));
+            }
+            return Ok(resp.stdout);
+        }
         if binder_enabled()
             && let BinderAttempt::Done(res) = try_invoke_api_binder(req)
         {
@@ -1126,7 +1403,10 @@ mod android {
                 BinderAttempt::Done(Ok(()))
             }
             Err(
-                BinderError::Unsupported | BinderError::Unavailable(_) | BinderError::Protocol(_),
+                BinderError::Unsupported
+                | BinderError::Unavailable(_)
+                | BinderError::Protocol(_)
+                | BinderError::OemDrift { .. },
             ) => BinderAttempt::FallbackToCmd,
             Err(BinderError::CommandFailed(msg)) => {
                 BinderAttempt::Done(Err(IpcError::CommandFailed(msg)))
@@ -1139,6 +1419,11 @@ mod android {
 
     pub fn start_service(action: &str, timeout: Duration) -> Result<(), IpcError> {
         let uid = resolve_user_id();
+        let profile = resolve_runtime_profile();
+        let service = match profile {
+            RuntimeProfile::TermuxRs => super::TERMUXRS_SERVICE,
+            RuntimeProfile::LegacyTermux => super::TERMUX_SERVICE,
+        };
 
         if binder_enabled() {
             let shell_args = [
@@ -1147,7 +1432,7 @@ mod android {
                 uid.as_str(),
                 "-a",
                 action,
-                super::TERMUX_SERVICE,
+                service,
             ];
             match try_binder_activity_strs(&shell_args) {
                 BinderAttempt::Done(Ok(())) => return Ok(()),
@@ -1158,7 +1443,7 @@ mod android {
                         uid.as_str(),
                         "-a",
                         action,
-                        super::TERMUX_SERVICE,
+                        service,
                     ];
                     if let BinderAttempt::Done(res) = try_binder_activity_strs(&fg_shell_args) {
                         return res;
@@ -1169,19 +1454,22 @@ mod android {
             }
         }
 
-        let args = build_service_args(action, &uid);
+        let args = super::build_service_args_for_profile(profile, "start-service", action, &uid);
         match run_cmd_only(&args, timeout) {
             Ok(()) => Ok(()),
             Err(IpcError::CommandFailed(_)) => {
-                let fg_args =
-                    build_service_args_with_subcommand("start-foreground-service", action, &uid);
+                let fg_args = super::build_service_args_for_profile(
+                    profile,
+                    "start-foreground-service",
+                    action,
+                    &uid,
+                );
                 run_cmd_only(&fg_args, timeout)
             }
             Err(err) => Err(err),
         }
     }
 
-    const TERMUX_PACKAGE: &str = "com.termux";
     const MAX_DIRECT_BINDER_CLIP_BYTES: usize = 512 * 1024;
 
     fn direct_clipboard_enabled() -> bool {
@@ -1193,16 +1481,34 @@ mod android {
             let profile = profiling_enabled();
             let t0 = Instant::now();
             let uid = resolve_user_id().parse::<i32>().unwrap_or(0);
-            if let Ok(opt_text) = termux_binder::clipboard_get(TERMUX_PACKAGE, uid) {
-                let bytes = opt_text.map_or_else(Vec::new, String::into_bytes);
-                if profile {
-                    eprintln!(
-                        "[profile] transport=iclipboard method=getPrimaryClip total={}us bytes={}",
-                        t0.elapsed().as_micros(),
-                        bytes.len()
-                    );
+            let pkg = calling_package();
+            match classify_direct_clipboard_get(termux_binder::clipboard_get(&pkg, uid)) {
+                DirectClipboardDecision::Allowed(bytes) => {
+                    if profile {
+                        eprintln!(
+                            "[profile] transport=iclipboard method=getPrimaryClip total={}us bytes={}",
+                            t0.elapsed().as_micros(),
+                            bytes.len()
+                        );
+                    }
+                    return Ok(bytes);
                 }
-                return Ok(bytes);
+                DirectClipboardDecision::AmbiguousNullFallback => {
+                    if profile {
+                        eprintln!(
+                            "[profile] transport=iclipboard method=getPrimaryClip guard=ambiguous_null_fallback total={}us",
+                            t0.elapsed().as_micros()
+                        );
+                    }
+                }
+                DirectClipboardDecision::ErrorFallback => {
+                    if profile {
+                        eprintln!(
+                            "[profile] transport=iclipboard method=getPrimaryClip guard=error_fallback total={}us",
+                            t0.elapsed().as_micros()
+                        );
+                    }
+                }
             }
         }
         let req = ApiRequest::new("Clipboard").wait_for_cmd_exit(false);
@@ -1217,7 +1523,8 @@ mod android {
             let profile = profiling_enabled();
             let t0 = Instant::now();
             let uid = resolve_user_id().parse::<i32>().unwrap_or(0);
-            if termux_binder::clipboard_set(text, TERMUX_PACKAGE, uid).is_ok() {
+            let pkg = calling_package();
+            if termux_binder::clipboard_set(text, &pkg, uid).is_ok() {
                 if profile {
                     eprintln!(
                         "[profile] transport=iclipboard method=setPrimaryClip total={}us bytes={}",
@@ -1269,14 +1576,141 @@ mod android {
         let args = build_view_args(url, validated_component, &uid)?;
         run_cmd_only(&args, timeout)
     }
+
+    fn direct_aidl_enabled() -> bool {
+        binder_enabled() && env::var_os("TERMUX_API_RS_DISABLE_DIRECT_AIDL").is_none()
+    }
+
+    fn calling_package() -> String {
+        if let Ok(pkg) = env::var("TERMUX_API_RS_PACKAGE")
+            && !pkg.is_empty()
+        {
+            return pkg;
+        }
+        resolve_calling_package().to_owned()
+    }
+
+    pub fn vibrate(duration_ms: i32, force: bool) -> Result<(), IpcError> {
+        if direct_aidl_enabled() {
+            let pkg = calling_package();
+            let t0 = Instant::now();
+            if termux_binder::vibrator_vibrate_oneshot(duration_ms, None, force, &pkg).is_ok() {
+                if profiling_enabled() {
+                    eprintln!(
+                        "[profile] transport=ivibrator method=vibrate total={}us duration_ms={duration_ms} force={force}",
+                        t0.elapsed().as_micros()
+                    );
+                }
+                return Ok(());
+            }
+        }
+        let mut req = ApiRequest::new("Vibrate").extra_int("duration", i64::from(duration_ms));
+        if force {
+            req = req.extra_bool("force", true);
+        }
+        invoke_api(&req).map(|_| ())
+    }
+
+    pub fn volume_list() -> Result<Vec<u8>, IpcError> {
+        if direct_aidl_enabled() {
+            let t0 = Instant::now();
+            let mut entries = Vec::with_capacity(AUDIO_STREAMS.len());
+            let mut all_ok = true;
+            for &(name, stream_id) in AUDIO_STREAMS {
+                if let (Ok(vol), Ok(max_vol)) = (
+                    termux_binder::audio_get_stream_volume(stream_id),
+                    termux_binder::audio_get_stream_max_volume(stream_id),
+                ) {
+                    entries.push((name, vol, max_vol));
+                } else {
+                    all_ok = false;
+                    break;
+                }
+            }
+            if all_ok {
+                let json = format_volume_json(&entries);
+                if profiling_enabled() {
+                    eprintln!(
+                        "[profile] transport=iaudio method=list total={}us streams={}",
+                        t0.elapsed().as_micros(),
+                        entries.len()
+                    );
+                }
+                return Ok(json);
+            }
+        }
+        let req = ApiRequest::new("Volume");
+        invoke_api(&req)
+    }
+
+    pub fn volume_set(stream: &str, volume: i32) -> Result<(), IpcError> {
+        if direct_aidl_enabled()
+            && let Some(stream_id) = parse_audio_stream(stream)
+        {
+            let pkg = calling_package();
+            let t0 = Instant::now();
+            if termux_binder::audio_set_stream_volume(stream_id, volume, 0, &pkg).is_ok() {
+                if profiling_enabled() {
+                    eprintln!(
+                        "[profile] transport=iaudio method=setStreamVolume total={}us stream={stream} volume={volume}",
+                        t0.elapsed().as_micros()
+                    );
+                }
+                return Ok(());
+            }
+        }
+        let req = ApiRequest::new("Volume")
+            .extra_str("stream", stream)
+            .extra_int("volume", i64::from(volume));
+        invoke_api(&req).map(|_| ())
+    }
+
+    pub fn brightness_set(target: BrightnessTarget) -> Result<(), IpcError> {
+        match target {
+            BrightnessTarget::Level(level) => {
+                if direct_aidl_enabled() {
+                    let t0 = Instant::now();
+                    let norm = f32::from(level) / 255.0_f32;
+                    if termux_binder::display_set_brightness(0, norm).is_ok() {
+                        if profiling_enabled() {
+                            eprintln!(
+                                "[profile] transport=idisplay method=setBrightness total={}us level={level}",
+                                t0.elapsed().as_micros()
+                            );
+                        }
+                        return Ok(());
+                    }
+                }
+                let req = ApiRequest::new("Brightness").extra_int("brightness", i64::from(level));
+                invoke_api(&req).map(|_| ())
+            }
+            BrightnessTarget::Auto => {
+                let req = ApiRequest::new("Brightness").extra_bool("auto", true);
+                invoke_api(&req).map(|_| ())
+            }
+        }
+    }
 }
 
-/// Invokes a `Termux:API` receiver method over abstract Unix sockets + `/dev/binder`
-/// (with automatic `/system/bin/cmd` fallback).
+/// Invokes a `TermuxRS` bridge or legacy `Termux:API` request.
+///
+/// Under [`RuntimeProfile::TermuxRs`] (the default when `TERMUXRS_BRIDGE_SOCK` or the
+/// `dev.cloudish.termuxrs` prefix is active), routes directly over the Freezer-resistant
+/// `termuxrs-bridge.sock` on all Unix platforms without touching `com.termux.api`.
 ///
 /// # Errors
-/// Returns an [`IpcError`] on non-Android platforms, transport failure, timeout, or oversize output.
+/// Returns an [`IpcError`] on transport failure, timeout, peer rejection, or oversize output.
 pub fn invoke_api(req: &ApiRequest) -> Result<Vec<u8>, IpcError> {
+    #[cfg(unix)]
+    if resolve_runtime_profile() == RuntimeProfile::TermuxRs {
+        let bridge_req = req.to_bridge_request();
+        let resp = bridge::invoke_bridge(&bridge_req, req.timeout)?;
+        if let Some(err) = resp.error {
+            return Err(IpcError::CommandFailed(err));
+        }
+        return Ok(resp.stdout);
+    }
+
     #[cfg(any(
         target_os = "android",
         all(target_os = "linux", target_arch = "aarch64")
@@ -1291,9 +1725,20 @@ pub fn invoke_api(req: &ApiRequest) -> Result<Vec<u8>, IpcError> {
     {
         let _ = req;
         Err(IpcError::Unavailable(
-            "native Termux:API IPC requires target_os = \"android\"".to_owned(),
+            "native Termux:API IPC requires TermuxRS bridge or target_os = \"android\"".to_owned(),
         ))
     }
+}
+
+/// Invokes a `TermuxRS` bridge request and returns the full [`BridgeResponse`] including exit code
+/// and optional `SCM_RIGHTS` file descriptor.
+///
+/// # Errors
+/// Returns an [`IpcError`] on transport failure, timeout, peer rejection, or protocol error.
+#[cfg(unix)]
+pub fn invoke_api_response(req: &ApiRequest) -> Result<BridgeResponse, IpcError> {
+    let bridge_req = req.to_bridge_request();
+    bridge::invoke_bridge(&bridge_req, req.timeout)
 }
 
 /// Reads clipboard text via direct `android.content.IClipboard` `/dev/binder` IPC
@@ -1395,13 +1840,150 @@ pub fn start_view(url: &str, component: Option<&str>, timeout: Duration) -> Resu
     }
 }
 
+/// Triggers a one-shot device vibration directly via `IVibratorManagerService`, failing closed
+/// to `TermuxApiReceiver` (`Vibrate`).
+///
+/// # Errors
+/// Returns an [`IpcError`] if unsupported or all transport tiers fail.
+pub fn vibrate(duration_ms: i32, force: bool) -> Result<(), IpcError> {
+    #[cfg(any(
+        target_os = "android",
+        all(target_os = "linux", target_arch = "aarch64")
+    ))]
+    {
+        android::vibrate(duration_ms, force)
+    }
+    #[cfg(not(any(
+        target_os = "android",
+        all(target_os = "linux", target_arch = "aarch64")
+    )))]
+    {
+        let _ = (duration_ms, force);
+        Err(IpcError::Unavailable(
+            "native Android vibrator IPC requires target_os = \"android\"".to_owned(),
+        ))
+    }
+}
+
+/// Reads all audio stream volumes as JSON directly via `IAudioService`, failing closed
+/// to `TermuxApiReceiver` (`Volume`).
+///
+/// # Errors
+/// Returns an [`IpcError`] if unsupported or all transport tiers fail.
+pub fn volume_list() -> Result<Vec<u8>, IpcError> {
+    #[cfg(any(
+        target_os = "android",
+        all(target_os = "linux", target_arch = "aarch64")
+    ))]
+    {
+        android::volume_list()
+    }
+    #[cfg(not(any(
+        target_os = "android",
+        all(target_os = "linux", target_arch = "aarch64")
+    )))]
+    {
+        Err(IpcError::Unavailable(
+            "native Android audio IPC requires target_os = \"android\"".to_owned(),
+        ))
+    }
+}
+
+/// Sets the volume index for an audio stream directly via `IAudioService`, failing closed
+/// to `TermuxApiReceiver` (`Volume`).
+///
+/// # Errors
+/// Returns an [`IpcError`] if unsupported or all transport tiers fail.
+pub fn volume_set(stream: &str, volume: i32) -> Result<(), IpcError> {
+    #[cfg(any(
+        target_os = "android",
+        all(target_os = "linux", target_arch = "aarch64")
+    ))]
+    {
+        android::volume_set(stream, volume)
+    }
+    #[cfg(not(any(
+        target_os = "android",
+        all(target_os = "linux", target_arch = "aarch64")
+    )))]
+    {
+        let _ = (stream, volume);
+        Err(IpcError::Unavailable(
+            "native Android audio IPC requires target_os = \"android\"".to_owned(),
+        ))
+    }
+}
+
+/// Sets screen brightness directly via `IDisplayManager`, failing closed to `TermuxApiReceiver`
+/// (`Brightness`).
+///
+/// # Errors
+/// Returns an [`IpcError`] if unsupported or all transport tiers fail.
+pub fn brightness_set(target: BrightnessTarget) -> Result<(), IpcError> {
+    #[cfg(any(
+        target_os = "android",
+        all(target_os = "linux", target_arch = "aarch64")
+    ))]
+    {
+        android::brightness_set(target)
+    }
+    #[cfg(not(any(
+        target_os = "android",
+        all(target_os = "linux", target_arch = "aarch64")
+    )))]
+    {
+        let _ = target;
+        Err(IpcError::Unavailable(
+            "native Android display IPC requires target_os = \"android\"".to_owned(),
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        ApiRequest, DEFAULT_TIMEOUT, IpcError, build_broadcast_args, build_service_args,
-        build_service_args_with_subcommand, build_view_args, sanitize_user_id, start_view,
-        validate_view_component,
+        ApiRequest, DEFAULT_TIMEOUT, DirectClipboardDecision, IpcError, build_broadcast_args,
+        build_service_args, build_service_args_with_subcommand, build_view_args,
+        classify_direct_clipboard_get, format_volume_json, parse_audio_stream,
+        parse_euid_from_proc_status, sanitize_user_id, start_view, validate_view_component,
     };
+
+    #[test]
+    fn background_clipboard_guard_fails_closed_on_ambiguous_null_reply() {
+        assert_eq!(
+            classify_direct_clipboard_get::<&str>(Ok(Some("secret".to_owned()))),
+            DirectClipboardDecision::Allowed(b"secret".to_vec())
+        );
+        // Explicit empty string clip (`present=1, mText=""`) is provably allowed.
+        assert_eq!(
+            classify_direct_clipboard_get::<&str>(Ok(Some(String::new()))),
+            DirectClipboardDecision::Allowed(Vec::new())
+        );
+        // Null ClipData (`present=0`) is wire-identical to silent background denial -> fallback!
+        assert_eq!(
+            classify_direct_clipboard_get::<&str>(Ok(None)),
+            DirectClipboardDecision::AmbiguousNullFallback
+        );
+        assert_eq!(
+            classify_direct_clipboard_get(Err("remote exception -1")),
+            DirectClipboardDecision::ErrorFallback
+        );
+        assert_eq!(
+            classify_direct_clipboard_get(Err("ClipData contains bitmap icon")),
+            DirectClipboardDecision::ErrorFallback
+        );
+    }
+
+    #[test]
+    fn proc_status_euid_parser_distinguishes_adb_shell_from_app_uids() {
+        let shell = "Name:\tsh\nUid:\t2000\t2000\t2000\t2000\nGid:\t2000\t2000\t2000\t2000\n";
+        assert_eq!(parse_euid_from_proc_status(shell), Some(2000));
+
+        let termux = "Name:\tbash\nUid:\t10234\t10234\t10234\t10234\n";
+        assert_eq!(parse_euid_from_proc_status(termux), Some(10234));
+
+        assert_eq!(parse_euid_from_proc_status("Name:\tfoo\n"), None);
+    }
 
     #[test]
     fn user_id_sanitization_matches_termux_shell_rules() {
@@ -1473,6 +2055,15 @@ mod tests {
             "0",
         );
         assert_eq!(wake_fg[1], "start-foreground-service");
+
+        let wake_rs = super::build_service_args_for_profile(
+            super::RuntimeProfile::TermuxRs,
+            "start-foreground-service",
+            super::TERMUXRS_BRIDGE_WAKE_ACTION,
+            "0",
+        );
+        assert!(wake_rs.iter().any(|a| a == super::TERMUXRS_SERVICE));
+        assert!(!wake_rs.iter().any(|a| a.contains("com.termux")));
 
         let view = build_view_args("https://example.invalid", None, "0")
             .expect("none component should succeed");
@@ -1587,5 +2178,33 @@ mod tests {
                 "expected start_view InvalidInput for {invalid:?}"
             );
         }
+    }
+
+    #[test]
+    fn extra_long_array_and_audio_helpers_format_cleanly() {
+        let mut req = ApiRequest::new("Notification")
+            .extra_str("title", "Alert")
+            .extra_bool("alert-once", true)
+            .extra_int("led-on", 300)
+            .extra_long_array("vibrate", &[500, 1000, 500]);
+        req.user_id = "0".to_owned();
+        let args = build_broadcast_args(&req, "in", "out");
+        assert!(
+            args.windows(3)
+                .any(|w| w == ["--ela", "vibrate", "500,1000,500"])
+        );
+        assert!(args.windows(3).any(|w| w == ["--ei", "led-on", "300"]));
+        assert!(args.windows(3).any(|w| w == ["--ez", "alert-once", "true"]));
+
+        assert_eq!(parse_audio_stream("music"), Some(3));
+        assert_eq!(parse_audio_stream("ALARM"), Some(4));
+        assert_eq!(parse_audio_stream("invalid"), None);
+
+        let json = String::from_utf8(format_volume_json(&[("alarm", 5, 7), ("music", 8, 15)]))
+            .expect("utf8 json");
+        assert!(json.contains("\"stream\": \"alarm\""));
+        assert!(json.contains("\"volume\": 5"));
+        assert!(json.contains("\"max_volume\": 7"));
+        assert!(json.contains("\"stream\": \"music\""));
     }
 }

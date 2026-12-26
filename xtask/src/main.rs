@@ -1,3 +1,5 @@
+mod bench;
+mod install;
 mod tooling;
 
 use std::env;
@@ -213,7 +215,7 @@ fn parse_deploy_args(args: &[String]) -> Result<(DeployDest, DeployTarget), Stri
 
 fn usage() {
     eprintln!(
-        "usage:\n  cargo xtask check\n  cargo xtask android-clippy\n  cargo xtask android-build\n  cargo xtask android-bash-builtin\n  cargo xtask deploy-bash --ssh <host>\n  cargo xtask deploy --local [--target native|x86-64-v2]\n  cargo xtask deploy --ssh <host> --target <native|x86-64-v2|android>\n  cargo xtask deps-check [--strict]"
+        "usage:\n  cargo xtask check\n  cargo xtask android-clippy\n  cargo xtask android-build\n  cargo xtask android-bash-builtin\n  cargo xtask deploy-bash --ssh <host>\n  cargo xtask deploy --local [--target native|x86-64-v2]\n  cargo xtask deploy --ssh <host> --target <native|x86-64-v2|android>\n  cargo xtask install [--bin-dir <dir>] [--binary <path>] [--dry-run] [--uninstall] [--force-applet <name>]\n  cargo xtask bench [--mode cli|builtin|all] [--runs <n>] [--warmup <n>] [--binary <path>] [--builtin <so>] [--markdown | --json]\n  cargo xtask deps-check [--strict]"
     );
 }
 
@@ -244,6 +246,14 @@ fn main() -> ExitCode {
             let rest: Vec<String> = args.collect();
             let (dest, target) = parse_deploy_args(&rest)?;
             tooling::deploy(&root, RELEASE_PACKAGES, &dest, target)
+        }),
+        Some("install") => {
+            let rest: Vec<String> = args.collect();
+            install::run_install(&rest)
+        }
+        Some("bench") => repository_root().and_then(|root| {
+            let rest: Vec<String> = args.collect();
+            bench::run_bench(&root, &rest)
         }),
         Some("deps-check") => {
             let strict = match args.next().as_deref() {
